@@ -1,5 +1,8 @@
 # APEX Protocol — Atomic Payment EXchange Protocol
-## Technical Specification v1.0.0
+## Technical Specification v1.1.0
+
+**Status:** Draft standard proposal. **Supersedes:** v1.0.0 (see [CHANGELOG](./CHANGELOG.md)).
+**Reference implementation:** [`reference/`](./reference/) (Python).
 
 ---
 
@@ -9,24 +12,47 @@
 
 ## Table of Contents
 
+0. [Conventions](#0-conventions)
 1. [Preamble & Design Philosophy](#1-preamble--design-philosophy)
 2. [Fundamental Failure Taxonomy](#2-fundamental-failure-taxonomy)
 3. [Core Architectural Principles](#3-core-architectural-principles)
-4. [Transaction Lifecycle State Machine](#4-transaction-lifecycle-state-machine)
-5. [Message Schema Specification (JSON)](#5-message-schema-specification-json)
-6. [Idempotency & Deduplication Engine](#6-idempotency--deduplication-engine)
+4. [State Machines](#4-state-machines)
+5. [Message Specification](#5-message-specification)
+6. [Idempotency & Deduplication](#6-idempotency--deduplication)
 7. [Confirmed Delivery Protocol (CDP)](#7-confirmed-delivery-protocol-cdp)
-8. [Timeout & Uncertainty Resolution Framework](#8-timeout--uncertainty-resolution-framework)
-9. [Two-Phase Commit with Saga Compensation](#9-two-phase-commit-with-saga-compensation)
+8. [Timeouts & Uncertainty Resolution](#8-timeouts--uncertainty-resolution)
+9. [Hybrid Atomicity: Lock-Execute-Confirm and Sagas](#9-hybrid-atomicity-lock-execute-confirm-and-sagas)
 10. [Network Resilience & Connectivity Degradation](#10-network-resilience--connectivity-degradation)
-11. [POS & ATM Terminal Specifics](#11-pos--atm-terminal-specifics)
-12. [Cryptographic Asset Integration](#12-cryptographic-asset-integration)
+11. [POS & ATM Terminal Requirements](#11-pos--atm-terminal-requirements)
+12. [Crypto-Asset Settlement Profile](#12-crypto-asset-settlement-profile)
 13. [Reconciliation & Audit Trail](#13-reconciliation--audit-trail)
 14. [Security Architecture](#14-security-architecture)
-15. [Interoperability with ISO 20022 & Legacy Systems](#15-interoperability-with-iso-20022--legacy-systems)
+15. [Interoperability with ISO 20022, ISO 8583 & Legacy Systems](#15-interoperability-with-iso-20022-iso-8583--legacy-systems)
 16. [Conformance Levels](#16-conformance-levels)
 17. [Error Codes Reference](#17-error-codes-reference)
 18. [Glossary](#18-glossary)
+
+---
+
+## 0. Conventions
+
+The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY** and **OPTIONAL** are to be interpreted as described in BCP 14 ([RFC 2119], [RFC 8174]) when, and only when, they appear in all capitals.
+
+Normative references:
+
+| Reference | Used for |
+|---|---|
+| RFC 3339 | Timestamps |
+| RFC 4648 §5 | base64url encoding (no padding) |
+| RFC 8032 | Ed25519 signatures |
+| RFC 8446 | TLS 1.3 |
+| RFC 8785 | JSON Canonicalization Scheme (JCS) |
+| RFC 9180 | Hybrid Public Key Encryption (HPKE) |
+| RFC 9562 | UUID version 7 |
+| FIPS 202 | SHA3-256 |
+| ISO 4217 | Currency codes and minor units |
+
+Notation: `JCS(x)` is the RFC 8785 canonical UTF-8 serialisation of JSON value `x`. `H(x)` is the lowercase hexadecimal SHA3-256 digest of byte string `x`. `Sign(k, x)` is an Ed25519 signature by key `k` over byte string `x`, encoded base64url without padding.
 
 ---
 
@@ -34,7 +60,7 @@
 
 ### 1.1 Motivation
 
-The ISO 20022 standard, whilst representing a commendable advancement in financial messaging interoperability, was architected primarily as a *data format specification* rather than a *behavioral protocol*. It prescribes the *shape* of messages admirably, yet remains conspicuously silent upon the *choreography* of what transpires when those messages traverse unreliable networks, encounter unresponsive endpoints, or arrive in ambiguous terminal states.
+The ISO 20022 standard, whilst representing a commendable advancement in financial messaging interoperability, was architected primarily as a *data format specification* rather than a *behavioral protocol*. It prescribes the *shape* of messages admirably, yet remains conspicuously silent upon the *choreography* of what transpires when those messages traverse unreliable networks, encounter unresponsive endpoints, or arrive in ambiguous terminal states. (The UETR and SWIFT gpi tracking address a portion of this for cross-border credit transfers; they do not define a general state machine.)
 
 The consequences of this silence are well-documented in operational practice: a customer's account is debited at the acquiring bank, yet the POS terminal — having received no confirmation within its configured timeout window — displays "TRANSACTION DECLINED" and invites the customer to attempt the transaction anew. The customer obliges. The amount is debited twice. The reconciliation process, conducted hours later, discovers the discrepancy. The customer is aggrieved. The merchant is confused. The acquiring institution bears the burden of manual remediation.
 
@@ -42,79 +68,46 @@ APEX Protocol (Atomic Payment EXchange Protocol) addresses precisely these lacun
 
 ### 1.2 Design Axioms
 
-The following axioms are inviolable throughout this specification:
+**Axiom I — Definite Resolution.** Every transaction SHALL eventually reach exactly one of two terminal states: `COMMITTED` or `ROLLED_BACK`. `UNCERTAIN` and `ESCALATED` are transient. A transaction that cannot be confirmed `COMMITTED` SHALL be compensated to `ROLLED_BACK`, either automatically or by a signed Dispute Resolution Node (DRN) ruling.
 
-**Axiom I — The Principle of Definite Resolution:**
-Every transaction SHALL eventually arrive at one of precisely two terminal states: `COMMITTED` or `ROLLED_BACK`. The state `UNKNOWN` is a *transient* condition, never a terminal one. A transaction that cannot be confirmed committed SHALL be compensated to rolled-back.
+**Axiom II — Idempotent Execution.** A message delivered more than once — because of retransmission, timeout or application retry — SHALL have the same effect as a message delivered once.
 
-**Axiom II — The Principle of Idempotent Execution:**
-Any message, when delivered multiple times due to network retransmission, timeout-induced retry, or application-level retry logic, SHALL produce the same observable effect as if delivered exactly once. The financial system is a pure function with respect to transaction identifiers.
+**Axiom III — Cryptographic Non-Repudiation.** Every APEX message and every attestation SHALL be signed by its sender and verifiable by every other participant. No party can later deny that it sent a message it signed.
 
-**Axiom III — The Principle of Cryptographic Non-Repudiation:**
-Every state transition, every acknowledgement, every compensation instruction SHALL be cryptographically signed by the initiating party and verifiable by all participants. No party may retrospectively deny having committed, acknowledged, or declined a transaction.
+**Axiom IV — Hierarchical Timeout.** Timeouts SHALL be nested: message acknowledgement < phase < transaction < resolution < lock hold < settlement. When a timeout fires at one level, a defined action SHALL follow at the next level. The required inequalities are given in §8.2.
 
-**Axiom IV — The Principle of Hierarchical Timeout:**
-Timeouts SHALL be structured in a strict hierarchy such that terminal-level timeouts are shorter than network-level timeouts, which are shorter than protocol-level timeouts, which are shorter than settlement-level timeouts. A timeout at any level SHALL trigger a defined compensating action at the next level.
+**Axiom V — Lock Before Movement.** Funds SHALL be locked at the debiting custodian *before* any credit is executed anywhere. A lock is released only after a confirmed rollback, and turned into a debit only after a confirmed execution. The only permitted exception is the bounded offline mode of §10.2.
 
-**Axiom V — The Principle of Optimistic Debit Locking:**
-Funds SHALL be *locked* (reserved) before any network transmission occurs and *released* only upon confirmed rollback or *committed* only upon confirmed settlement. The window between lock and resolution SHALL be bounded by protocol-defined maximum durations.
-
-**Axiom VI — The Principle of Audit Immutability:**
-The audit log of every state transition, timestamped and cryptographically chained, SHALL be append-only, tamper-evident, and distributed across all participating institutions. Retroactive modification of audit records is architecturally impossible in a conformant implementation.
+**Axiom VI — Tamper-Evident Audit.** Every state transition SHALL be recorded in an append-only, hash-chained, signed audit log. The log head SHALL be periodically co-signed by Witness nodes, so any rewriting or truncation of the log can be detected.
 
 ### 1.3 Scope
 
-APEX Protocol governs transactions between and among the following participant categories:
-
-- **Retail Banking Institutions** — current accounts, savings accounts, overdraft facilities
-- **Central Banks & Clearing Houses** — RTGS systems, net settlement systems
-- **Payment Card Networks** — authorization, clearing, and settlement flows
-- **POS Terminals & Merchant Systems** — physical and virtual point-of-sale
-- **ATM Networks** — cash dispensing, deposit, and balance inquiry
-- **Cryptocurrency Exchanges & Custodians** — on-chain and off-chain settlement
-- **Mobile Payment Platforms** — NFC, QR, in-app payment flows
-- **Corporate Treasury Systems** — bulk transfers, payroll, B2B payments
-- **Money Transfer Operators** — cross-border remittance
-- **Embedded Finance Platforms** — API-first financial services
+APEX governs value transfer between: retail banks; central banks, RTGS and clearing houses; card networks, acquirers and issuers; POS terminals and merchant systems; ATM networks; crypto-asset exchanges and custodians; mobile and embedded-finance platforms; corporate treasury systems; and money-transfer operators.
 
 ### 1.4 Relationship to Existing Standards
 
-APEX Protocol does not replace ISO 20022 data schemas. Rather, it:
+APEX does not replace ISO 20022 or ISO 8583 data definitions. Instead it:
 
-1. **Wraps** ISO 20022 message payloads within APEX envelopes where backward compatibility is required
-2. **Extends** ISO 20022 with behavioral semantics that the base standard omits
-3. **Supersedes** ISO 20022 message choreography patterns where they are demonstrably insufficient
-4. **Augments** TCP/IP acknowledgement semantics with application-layer financial certainty guarantees
+1. **Wraps** legacy payloads in signed APEX envelopes where coexistence is required (§15);
+2. **Adds** behaviour (states, timeouts, resolution) that those standards leave to bilateral agreements;
+3. **Extends** transport-level acknowledgements (TCP, HTTP 2xx) with application-level persistence guarantees (§7).
 
 ---
 
 ## 2. Fundamental Failure Taxonomy
 
-Before prescribing remedies, one must precisely categorize the maladies. APEX recognizes eight canonical failure classes:
-
-### 2.1 Class F1 — Pre-Transmission Failure
-The message fails to depart the originating node entirely. The initiating system has constructed the message but network transmission has not commenced. **Effect:** No funds movement has occurred at any party. **Resolution:** Safe to retry immediately with identical transaction ID.
-
-### 2.2 Class F2 — In-Flight Failure (Outbound)
-The message has been transmitted but has not been received by the destination. The network link was severed mid-transmission. **Effect:** No funds movement. The destination node has no record. **Resolution:** Safe to retry with identical transaction ID (idempotency key prevents any duplicate effect if partial delivery occurred).
-
-### 2.3 Class F3 — Recipient Processing Failure
-The message was received by the destination, processing commenced, but the destination node failed mid-processing. **Effect:** *Indeterminate* — funds may or may not have moved. This is the most dangerous class. **Resolution:** Requires active state query against the destination; resolution by the Uncertainty Resolution Framework (§8).
-
-### 2.4 Class F4 — In-Flight Failure (Inbound — Response Lost)
-The destination processed the transaction successfully and transmitted a response, but the response was lost in transit. The origin never received confirmation. **Effect:** The transaction *succeeded* at the destination, but the origin believes it is uncertain. This is the canonical "bank debited, POS shows rejection" scenario. **Resolution:** Idempotency-safe retry will return the cached result of the already-completed operation. The origin MUST query before retrying a debit.
-
-### 2.5 Class F5 — Timeout Without State Knowledge
-The origin transmitted a request and a configured timeout elapsed without any response. The origin does not know whether F2, F3, or F4 occurred. **Effect:** Indeterminate. **Resolution:** Mandatory uncertainty resolution query before any compensating action.
-
-### 2.6 Class F6 — Partial Multi-Leg Failure
-In a multi-party transaction (e.g., cross-border transfer involving correspondent banks), one or more intermediate legs succeeded whilst others failed. **Effect:** Funds are in transit at an intermediate party; neither the origin nor the destination holds them. **Resolution:** Saga compensation (§9) unwinds the completed legs in reverse chronological order.
-
-### 2.7 Class F7 — Duplicate Submission
-The origin, mistakenly believing a previous submission failed, submits an identical transaction with a *different* transaction ID. **Effect:** Double deduction if not caught. **Resolution:** Content-based deduplication using a deterministic business-key hash independent of transaction ID (§6.4).
-
-### 2.8 Class F8 — Settlement Failure Post-Authorization
-Authorization was granted (funds locked), but the settlement instruction was never received within the settlement window. **Effect:** Funds remain locked indefinitely. **Resolution:** Automatic lock expiry and release after protocol-defined maximum hold duration.
+| Class | Name | What happened | Effect | Resolution |
+|---|---|---|---|---|
+| **F1** | Pre-transmission | The message never left the sender | Nothing moved | Retransmit the identical envelope |
+| **F2** | Outbound loss | Sent, but never reached the receiver | Nothing moved | Retransmit; idempotency absorbs any partial delivery |
+| **F3** | Receiver crash | Received; the receiver failed mid-processing | Atomic persistence (§6.2) guarantees *all or nothing*: either F2 (nothing persisted) or F4 (fully persisted) | Retransmit; if CDP budget exhausted → §8.3 |
+| **F4** | Response loss | Processed and persisted; the response was lost | Effect applied; the sender does not know | Retransmit: the receiver returns the cached response (§6.3) |
+| **F5** | Timeout without knowledge | The sender cannot tell F2, F3 or F4 apart | Indeterminate | `UNCERTAIN` → active resolution (§8.3) |
+| **F6** | Partial multi-leg | Some saga legs completed, a later leg failed | Value held at an intermediary | Reverse-order saga compensation (§9.4) |
+| **F7** | Business duplicate | A *new* transaction with the same business content (human re-try, double tap) | Possible double debit | Business-fingerprint check (§6.4) |
+| **F8** | Abandoned lock | Lock granted, the confirm never arrives | Funds held | Lock expiry, protected by the guarantees in §9.2 |
+| **F9** | Late arrival | A message arrives after the sender has already resolved the transaction without it | Orphaned lock or credit | Fencing (§8.4) plus `expires_at` (§14.4) |
+| **F10** | Initiator loss | The orchestrating initiator crashes or disappears mid-transaction | Locks or credits left pending | Write-ahead initiator state (§3.4) plus acceptor-side confirm (§9.2) |
 
 ---
 
@@ -125,649 +118,690 @@ Authorization was granted (funds locked), but the settlement instruction was nev
 ```
 ┌─────────────────────────────────────────────────────────┐
 │                   APPLICATION LAYER                      │
-│          Business Logic, UI, Merchant Systems            │
+│          Business logic, UI, merchant systems            │
 ├─────────────────────────────────────────────────────────┤
 │                  APEX PROTOCOL LAYER                     │
-│   State Machine │ Idempotency │ Saga │ Reconciliation    │
+│  State machines │ Idempotency │ Resolution │ Saga │ Audit│
 ├─────────────────────────────────────────────────────────┤
 │             CONFIRMED DELIVERY PROTOCOL (CDP)            │
-│   Application-level ACK/NACK with cryptographic proof    │
+│   Application-level ACK with signed persistence proof    │
+├─────────────────────────────────────────────────────────┤
+│                MESSAGE SECURITY LAYER                    │
+│   Ed25519 envelope signatures │ optional HPKE encryption │
 ├─────────────────────────────────────────────────────────┤
 │               TRANSPORT SECURITY LAYER                   │
-│         mTLS 1.3 │ Certificate Pinning │ HSTS            │
+│        mTLS 1.3 │ certificate pinning (terminals)        │
 ├─────────────────────────────────────────────────────────┤
 │                  TRANSPORT LAYER                         │
-│              TCP/IP │ QUIC (optional)                    │
+│               TCP/IP │ QUIC (optional)                   │
 └─────────────────────────────────────────────────────────┘
 ```
 
 ### 3.2 Participant Roles
 
-**Initiator:** The party that originates a payment instruction. Bears responsibility for idempotency key generation and retry orchestration.
+| Role | Responsibility |
+|---|---|
+| **Initiator** | Starts a transaction, generates `transaction_id` and `idempotency_key`, drives the transaction state machine, retries, resolves uncertainty, issues compensation. |
+| **Custodian** | Holds the debited account. Grants, commits, releases and expires locks. Its lock attestation is a payment guarantee (§9.2). |
+| **Acceptor** | Holds the credited account. Executes the credit and issues the execution proof. |
+| **Intermediary** | Routes or clears one leg of a multi-leg (saga) transaction. |
+| **Witness** | Receives signed audit checkpoints and counter-signs them. Never moves funds. |
+| **DRN** | Dispute Resolution Node: a third party trusted by both sides. Arbitrates `ESCALATED` transactions with a signed ruling. |
 
-**Acceptor:** The party that receives and processes the payment instruction. Bears responsibility for idempotency enforcement and state persistence.
+### 3.3 Role Mapping (informative)
 
-**Intermediary:** Any party that routes, clears, or partially processes a multi-leg transaction. Bears responsibility for leg-level atomicity and saga participation.
+| Scenario | Initiator | Custodian | Acceptor |
+|---|---|---|---|
+| Card POS purchase | Acquirer (on behalf of terminal) | Card issuer | Acquirer (merchant account) |
+| ATM withdrawal | ATM acquirer | Card issuer | The ATM itself (dispense = execute) |
+| Domestic credit transfer | Payer's bank or PSP | Payer's bank | Payee's bank |
+| Cross-border wire | Originating bank | Originating bank | Beneficiary bank (legs via intermediaries, §9.4) |
+| Crypto withdrawal | Exchange | Exchange custody ledger | On-chain settlement agent |
 
-**Custodian:** The institution that holds funds on behalf of an account holder. Bears responsibility for lock/release/commit semantics.
+One institution can hold several roles. Its messages to itself MAY then be internal function calls, but its state machines and audit entries MUST be the same as if the messages had been sent.
 
-**Witness:** A cryptographic audit node that receives attestations of state transitions but does not participate in fund movement. Bears responsibility for audit log integrity.
+### 3.4 Write-Ahead Rule
 
-### 3.3 The Lock-Execute-Confirm Paradigm
-
-All fund movements in APEX follow this inviolable three-phase paradigm:
-
-```
-PHASE 1: LOCK
-  Initiator generates transaction ID (UUID v7 — time-ordered)
-  Initiator generates idempotency key (deterministic hash of business parameters)
-  Custodian of debiting account locks (reserves) the specified amount
-  Lock record persisted with expiry timestamp
-  Lock ACK returned to Initiator with cryptographic proof
-
-PHASE 2: EXECUTE
-  Initiator transmits execute instruction to Acceptor with Lock Reference
-  Acceptor validates lock reference against Custodian
-  Acceptor executes credit to destination account
-  Acceptor returns execution proof to Initiator
-
-PHASE 3: CONFIRM
-  Initiator sends confirmation instruction to Custodian with execution proof
-  Custodian converts lock to permanent debit
-  Custodian returns commit receipt
-  Commit receipt distributed to all participants and Witness nodes
-  All parties advance state machine to COMMITTED
-```
+A participant MUST durably persist each state change *before* sending any message caused by that change. In particular, the Initiator MUST persist the transaction record, `transaction_id` and `idempotency_key` before the first `LOCK_REQ` leaves the node. As a consequence, after a crash every participant can find out what it might already have sent, and recover by retransmitting identical messages or running resolution (§8.3).
 
 ---
 
-## 4. Transaction Lifecycle State Machine
+## 4. State Machines
 
-### 4.1 States
+APEX defines three cooperating state machines: the **transaction** state machine run by the Initiator, the **lock** state machine run by the Custodian, and the **execution** state machine run by the Acceptor. `STATE_RSP` (§5.10) always reports the *responder's own* local state.
 
-| State | Description | Terminal? |
+### 4.1 Transaction States (Initiator)
+
+| State | Meaning | Terminal |
 |---|---|---|
-| `INITIATED` | Transaction record created, idempotency key registered | No |
-| `LOCK_PENDING` | Lock request transmitted to debiting custodian | No |
-| `LOCKED` | Funds successfully locked; lock proof received | No |
-| `EXECUTE_PENDING` | Execution instruction transmitted to acceptor | No |
-| `EXECUTED` | Acceptor confirmed credit; execution proof received | No |
-| `CONFIRM_PENDING` | Confirmation instruction transmitted to debiting custodian | No |
-| `COMMITTED` | All parties confirmed; transaction permanently settled | **Yes** |
-| `UNCERTAIN` | Timeout without state knowledge; resolution in progress | No |
-| `COMPENSATING` | Saga compensation underway; reversals being executed | No |
-| `ROLLED_BACK` | All legs reversed; funds returned to origin | **Yes** |
-| `DISPUTED` | Post-settlement dispute raised; under investigation | No |
-| `EXPIRED` | Lock held beyond maximum duration; auto-released | **Yes** |
+| `INITIATED` | Record and idempotency key persisted; nothing sent | No |
+| `LOCK_PENDING` | `LOCK_REQ` in flight | No |
+| `LOCKED` | Valid lock attestation held | No |
+| `EXECUTE_PENDING` | `EXEC_REQ` in flight | No |
+| `EXECUTED` | Valid execution proof held | No |
+| `CONFIRM_PENDING` | `CONFIRM_REQ` in flight | No |
+| `UNCERTAIN` | Outcome of an in-flight request unknown; resolution running | No |
+| `COMPENSATING` | Undoing completed steps | No |
+| `ESCALATED` | Automatic resolution failed; awaiting a DRN ruling | No |
+| `COMMITTED` | Debit and credit both final | **Yes** |
+| `ROLLED_BACK` | No net financial effect at any party | **Yes** |
 
-### 4.2 Valid Transitions
+### 4.2 Transaction Transitions
 
 ```
-INITIATED       → LOCK_PENDING
-LOCK_PENDING    → LOCKED          (lock ACK received)
-LOCK_PENDING    → UNCERTAIN       (timeout elapsed)
-LOCK_PENDING    → ROLLED_BACK     (lock rejected by custodian)
-LOCKED          → EXECUTE_PENDING
-EXECUTE_PENDING → EXECUTED        (execution proof received)
-EXECUTE_PENDING → UNCERTAIN       (timeout elapsed)
-EXECUTE_PENDING → COMPENSATING    (explicit rejection received)
-EXECUTED        → CONFIRM_PENDING
-CONFIRM_PENDING → COMMITTED       (commit receipt received)
-CONFIRM_PENDING → UNCERTAIN       (timeout elapsed)
-UNCERTAIN       → LOCKED          (resolution: lock exists, execute not sent)
-UNCERTAIN       → EXECUTED        (resolution: execution succeeded)
-UNCERTAIN       → ROLLED_BACK     (resolution: nothing was executed)
-UNCERTAIN       → COMPENSATING    (resolution: partial execution occurred)
-COMPENSATING    → ROLLED_BACK     (all compensation legs succeeded)
-COMPENSATING    → DISPUTED        (compensation leg failed; requires manual intervention)
-COMMITTED       → DISPUTED        (post-settlement dispute)
-EXPIRED         (terminal — no further transitions)
-ROLLED_BACK     (terminal — no further transitions)
-COMMITTED       (terminal — only via DISPUTED, which is administrative)
+INITIATED        → LOCK_PENDING      (LOCK_REQ about to be sent)
+INITIATED        → ROLLED_BACK       (aborted before sending: validation, duplicate, cancel)
+LOCK_PENDING     → LOCKED            (LOCK_ACK with valid attestation)
+LOCK_PENDING     → ROLLED_BACK       (LOCK_REJ)
+LOCK_PENDING     → UNCERTAIN         (CDP budget exhausted / phase timeout)
+LOCKED           → EXECUTE_PENDING   (EXEC_REQ about to be sent)
+LOCKED           → COMPENSATING      (cancel, or lock too close to expiry; compensation = LOCK_RELEASE)
+EXECUTE_PENDING  → EXECUTED          (EXEC_ACK with valid execution proof)
+EXECUTE_PENDING  → COMPENSATING      (EXEC_REJ; compensation = LOCK_RELEASE)
+EXECUTE_PENDING  → UNCERTAIN         (CDP budget exhausted / phase timeout)
+EXECUTED         → CONFIRM_PENDING   (CONFIRM_REQ about to be sent)
+CONFIRM_PENDING  → COMMITTED         (COMMIT_RCPT)
+CONFIRM_PENDING  → COMPENSATING      (CONFIRM_REJ; compensation = CREDIT_REVERSAL)
+CONFIRM_PENDING  → UNCERTAIN         (CDP budget exhausted / phase timeout)
+UNCERTAIN        → LOCKED            (lock live, no execution; forward recovery)
+UNCERTAIN        → EXECUTED          (execution proven, lock live; forward recovery)
+UNCERTAIN        → COMMITTED         (custodian reports COMMITTED)
+UNCERTAIN        → COMPENSATING      (partial effect must be undone)
+UNCERTAIN        → ROLLED_BACK       (no effect anywhere, all relevant parties fenced)
+UNCERTAIN        → ESCALATED         (resolution window elapsed)
+COMPENSATING     → ROLLED_BACK       (all compensations acknowledged COMPENSATED)
+COMPENSATING     → ESCALATED         (a compensation FAILED definitively)
+ESCALATED        → COMMITTED         (signed DRN ruling)
+ESCALATED        → ROLLED_BACK       (signed DRN ruling)
 ```
+
+Any other transition is invalid and MUST be refused (`APEX-043`). `COMMITTED` and `ROLLED_BACK` have no outgoing transitions.
+
+**Post-settlement disputes** (chargebacks, fraud claims) do not reopen a committed transaction. They are new transactions in the reverse direction, linked through `correlation.parent_transaction_id`.
+
+### 4.3 Lock States (Custodian)
+
+| State | Meaning | Terminal |
+|---|---|---|
+| `NO_RECORD` | Implicit: nothing known | — |
+| `LOCKED` | Funds reserved until `lock_expires_at` | No |
+| `REJECTED` | `LOCK_REQ` refused; record kept for idempotency | Yes |
+| `COMMITTED` | Lock converted to a debit (`final_amount`); any remainder released | Yes |
+| `RELEASED` | Lock released by `COMP_REQ(LOCK_RELEASE)` | Yes |
+| `EXPIRED` | Lock reached `lock_expires_at` without a valid confirm | Yes |
+| `FENCED` | Tombstone written by a fencing `STATE_QRY` while `NO_RECORD` (§8.4) | Yes |
+
+Transitions: `NO_RECORD → LOCKED | REJECTED | FENCED`; `LOCKED → COMMITTED | RELEASED | EXPIRED`.
+
+### 4.4 Execution States (Acceptor)
+
+| State | Meaning | Terminal |
+|---|---|---|
+| `NO_RECORD` | Implicit | — |
+| `EXECUTED` | Credit applied; execution proof issued | No |
+| `REJECTED` | `EXEC_REQ` refused | Yes |
+| `REVERSED` | Credit reversed by `COMP_REQ(CREDIT_REVERSAL)` | Yes |
+| `FENCED` | Tombstone written by a fencing `STATE_QRY` while `NO_RECORD` | Yes |
+
+Transitions: `NO_RECORD → EXECUTED | REJECTED | FENCED`; `EXECUTED → REVERSED`.
+
+An `EXECUTED` record is *settled* once the acceptor learns the matching lock is `COMMITTED` (via `COMMIT_RCPT` relay, `STATE_QRY`, or reconciliation). After that, it MUST refuse `CREDIT_REVERSAL` (`APEX-052`).
 
 ---
 
-## 5. Message Schema Specification (JSON)
+## 5. Message Specification
 
-All APEX messages are JSON objects conforming to the following schemas. All timestamps are RFC 3339 with microsecond precision and explicit UTC offset. All monetary amounts are strings representing decimal values to avoid floating-point imprecision.
+### 5.1 General Rules
 
-### 5.1 APEX Envelope (all messages)
+1. Every APEX message is a JSON object in the envelope format of §5.2, encoded in UTF-8.
+2. Signed content MUST NOT contain non-integer JSON numbers. Integers MUST be in the range ±(2⁵³−1). Decimal quantities (amounts, scores, coordinates) are strings.
+3. **Amounts** are objects `{"value": "<decimal>", "currency": "<code>"}`. `value` MUST match `^(0|[1-9][0-9]*)(\.[0-9]+)?$`, MUST be non-negative, and MUST have exactly the number of fractional digits defined for the currency (ISO 4217 exponent, or the registered exponent for crypto-assets). Examples: `"1500.00"` USD, `"1500"` JPY, `"0.00150000"` BTC.
+4. **Timestamps** are RFC 3339 in UTC with exactly six fractional digits and a `Z` suffix: `2026-03-15T14:23:45.123456Z`.
+5. **Identifiers**: `envelope_id`, `transaction_id` and every `*_reference` are lowercase hyphenated UUIDv7 (RFC 9562). `idempotency_key` is 64 lowercase hex characters (§6.1).
+6. Receivers MUST ignore unknown fields inside `body` (forward compatibility). However, those fields remain covered by the signature.
+
+### 5.2 Envelope
 
 ```json
 {
-  "$schema": "https://apex-protocol.org/schemas/v1/envelope.json",
-  "apex_version": "1.0.0",
-  "envelope_id": "<UUID v7>",
-  "message_type": "<see §5.x>",
-  "created_at": "2024-11-15T14:23:45.123456Z",
-  "expires_at": "2024-11-15T14:24:15.123456Z",
+  "apex_version": "1.1.0",
+  "envelope_id": "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+  "message_type": "LOCK_REQ",
+  "created_at": "2026-03-15T14:23:45.123456Z",
+  "expires_at": "2026-03-15T14:24:45.123456Z",
   "sender": {
-    "institution_id": "<BIC or APEX-registered identifier>",
-    "node_id": "<specific processing node within institution>",
-    "participant_role": "INITIATOR | ACCEPTOR | INTERMEDIARY | CUSTODIAN | WITNESS"
+    "institution_id": "ACQRUS33",
+    "node_id": "acq-node-1",
+    "participant_role": "INITIATOR"
   },
   "recipient": {
-    "institution_id": "<BIC or APEX-registered identifier>",
-    "node_id": "<specific processing node, or null for institution-wide routing>"
+    "institution_id": "ISSRUS44",
+    "node_id": null
   },
   "routing": {
-    "priority": "URGENT | HIGH | NORMAL | BATCH",
-    "network_path": ["<institution_id>", "..."],
+    "priority": "NORMAL",
+    "network_path": ["ACQRUS33", "ISSRUS44"],
     "max_hops": 8
-  },
-  "security": {
-    "signature_algorithm": "Ed25519",
-    "signature": "<base64url-encoded signature over canonical JSON body>",
-    "signing_key_id": "<key fingerprint>",
-    "encryption_algorithm": "X25519-ChaCha20-Poly1305",
-    "encrypted": false
   },
   "delivery": {
     "requires_cdp_ack": true,
-    "cdp_ack_timeout_ms": 30000,
-    "cdp_ack_endpoint": "https://node.institution.example/apex/cdp/ack",
+    "cdp_ack_timeout_ms": 5000,
     "retry_policy": {
-      "max_attempts": 5,
+      "max_attempts": 4,
       "backoff_strategy": "EXPONENTIAL_JITTER",
       "initial_delay_ms": 500,
-      "max_delay_ms": 30000,
-      "jitter_factor": 0.3
+      "max_delay_ms": 4000,
+      "jitter_factor": "0.3"
     }
   },
   "correlation": {
-    "transaction_id": "<UUID v7 — primary transaction identifier>",
-    "idempotency_key": "<SHA3-256 of deterministic business parameters>",
-    "saga_id": "<UUID v7 — null for single-leg transactions>",
-    "leg_sequence": 1,
-    "parent_transaction_id": "<UUID v7 or null>",
-    "batch_id": "<UUID v7 or null>"
+    "transaction_id": "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a50",
+    "idempotency_key": "9f2c…64 hex chars…",
+    "business_fingerprint": "41ab…64 hex chars…",
+    "saga_id": null,
+    "leg_sequence": null,
+    "parent_transaction_id": null,
+    "batch_id": null
+  },
+  "security": {
+    "signature_algorithm": "Ed25519",
+    "signing_key_id": "3f9a0c6e1d2b4a5f8e7d6c5b4a392817",
+    "signature": "<base64url Ed25519 signature>",
+    "encryption": null
   },
   "body": { }
 }
 ```
 
-### 5.2 Lock Request (LOCK_REQ)
+| Field | Rule |
+|---|---|
+| `apex_version` | Semantic version. A receiver MUST accept the same MAJOR and a MINOR ≤ its own, and otherwise reply `APEX-006`. |
+| `expires_at` | `created_at` < `expires_at` ≤ `created_at` + 300 s. It MUST also be at least the full CDP budget (§8.2), so that every retransmission of the same envelope is still valid. |
+| `recipient.institution_id` | MUST equal the receiver's own ID, otherwise `APEX-005`. |
+| `correlation.business_fingerprint` | Present on `LOCK_REQ` (§6.4); OPTIONAL elsewhere. |
+| `security.signing_key_id` | Lowercase hex of the first 16 bytes of `SHA3-256(raw 32-byte Ed25519 public key)`. |
+| `security.signature` | `Sign(k, JCS(envelope with the security.signature member removed))`. The signature covers *every other field*, including `recipient`, `expires_at` and `correlation`. |
+| `security.encryption` | `null`, or an HPKE descriptor (§14.2). When present, `body` is replaced by `{"ciphertext": "...", "enc": "..."}`. The signature is computed over the *plaintext* envelope before encryption (sign-then-encrypt). The receiver decrypts first and then verifies (§14.2). |
+
+### 5.3 Attestations
+
+An *attestation* is a portable signed statement. A third party can verify it without trusting whoever relays it, because it signs only its claims and is not tied to any envelope:
 
 ```json
 {
-  "message_type": "LOCK_REQ",
-  "body": {
-    "debiting_account": {
-      "account_identifier": "<IBAN | account_number | crypto_address>",
-      "account_type": "IBAN | BBAN | CRYPTO | VIRTUAL",
-      "currency": "<ISO 4217 or crypto ticker>",
-      "institution_id": "<BIC>"
-    },
-    "amount": {
-      "value": "1500.00",
-      "currency": "USD",
-      "minor_units": 2
-    },
-    "lock_duration_seconds": 120,
-    "purpose": {
-      "code": "GDDS | SVCS | TRFD | CDDP | LOAN | ...",
-      "reference": "<merchant or payee reference string>",
-      "regulatory_purpose_code": "<jurisdiction-specific code or null>"
-    },
-    "merchant": {
-      "id": "<merchant_id>",
-      "name": "Acme Electronics",
-      "category_code": "5734",
-      "terminal_id": "<terminal_id>",
-      "location": {
-        "country": "US",
-        "city": "New York",
-        "coordinates": { "lat": 40.7128, "lon": -74.0060 }
-      }
-    },
-    "risk_signals": {
-      "device_fingerprint": "<hash>",
-      "ip_address": "<client IP or null for POS>",
-      "velocity_check_passed": true,
-      "fraud_score": 0.02
-    }
+  "claims": { "type": "LOCK", "...": "..." },
+  "signing_key_id": "<key id>",
+  "signature": "<Sign(k, JCS(claims))>"
+}
+```
+
+| Attestation | Issuer | `claims` members |
+|---|---|---|
+| `LOCK` | Custodian | `type`, `transaction_id`, `lock_reference`, `custodian_institution_id`, `debiting_account`, `amount`, `lock_expires_at` |
+| `EXECUTION` | Acceptor | `type`, `transaction_id`, `lock_reference`, `execution_reference`, `acceptor_institution_id`, `crediting_account`, `amount`, `executed_at`, `proof_type`, `proof_data` |
+| `COMMIT` | Custodian | `type`, `transaction_id`, `lock_reference`, `execution_reference`, `commit_reference`, `final_amount`, `committed_at` |
+| `STATE` | Any | `type`, `transaction_id`, `participant_role`, `participant_state`, `observed_at` |
+| `RULING` | DRN | `type`, `transaction_id`, `outcome`, `reason`, `ruled_at`, `evidence` (list of attestation hashes) |
+
+### 5.4 LOCK_REQ (Initiator → Custodian)
+
+```json
+{
+  "debiting_account": {
+    "account_identifier": "US64SVBKUS6S3300958879",
+    "account_type": "IBAN | BBAN | PAN_TOKEN | CRYPTO | VIRTUAL",
+    "institution_id": "ISSRUS44"
+  },
+  "amount": { "value": "1500.00", "currency": "USD" },
+  "lock_duration_seconds": 900,
+  "purpose": {
+    "code": "GDDS",
+    "reference": "ORDER-7781",
+    "regulatory_purpose_code": null
+  },
+  "merchant": {
+    "id": "M-001",
+    "name": "Acme Electronics",
+    "category_code": "5734",
+    "terminal_id": "T-0042",
+    "location": { "country": "US", "city": "New York", "lat": "40.7128", "lon": "-74.0060" }
+  },
+  "risk_signals": {
+    "device_fingerprint": "<hash>",
+    "velocity_check_passed": true,
+    "fraud_score": "0.02"
+  },
+  "offline_authorization": null
+}
+```
+
+`lock_duration_seconds` MUST satisfy inequality (3) of §8.2 and MUST NOT exceed 7200. `merchant`, `risk_signals` and `offline_authorization` are OPTIONAL. Raw IP addresses SHOULD NOT be sent. If they are, they fall under the data-minimisation rules of §14.6.
+
+### 5.5 LOCK_ACK (Custodian → Initiator)
+
+```json
+{
+  "lock_reference": "<UUIDv7>",
+  "locked_amount": { "value": "1500.00", "currency": "USD" },
+  "lock_expires_at": "2026-03-15T14:38:45.123456Z",
+  "lock_attestation": { "claims": { "type": "LOCK", "...": "..." }, "signing_key_id": "...", "signature": "..." }
+}
+```
+
+A `LOCK_ACK` always means the lock was granted in full. Balances MUST NOT be disclosed (§14.6).
+
+### 5.6 LOCK_REJ (Custodian → Initiator)
+
+```json
+{
+  "error_code": "APEX-020",
+  "reason": "INSUFFICIENT_FUNDS",
+  "message": "Human-readable text without balance figures",
+  "retry_permitted": false,
+  "retry_after_seconds": null
+}
+```
+
+### 5.7 EXEC_REQ (Initiator → Acceptor)
+
+```json
+{
+  "lock_attestation": { "claims": { "type": "LOCK", "...": "..." }, "signing_key_id": "...", "signature": "..." },
+  "crediting_account": {
+    "account_identifier": "GB33BUKB20201555555555",
+    "account_type": "IBAN",
+    "institution_id": "MERCGB22"
+  },
+  "amount": { "value": "1500.00", "currency": "USD" },
+  "fx_lock_reference": null,
+  "settlement_instruction": {
+    "settlement_method": "RTGS | DNS | CRYPTO_ON_CHAIN | INTERNAL",
+    "settlement_date": "2026-03-15",
+    "settlement_window": "IMMEDIATE | SAME_DAY | T1 | T2"
+  },
+  "remittance_information": {
+    "structured": { "creditor_reference_type": "SCOR", "creditor_reference": "INV-2026-001234" },
+    "unstructured": "Payment for invoice INV-2026-001234"
   }
 }
 ```
 
-### 5.3 Lock Acknowledgement (LOCK_ACK)
+Before executing, the Acceptor MUST check all of the following:
+(a) the lock attestation's signature is valid under the custodian's registered key (offline check; no round trip needed);
+(b) `claims.transaction_id` equals the envelope's `transaction_id`;
+(c) `amount` ≤ `claims.amount` and is in the same currency;
+(d) `claims.lock_expires_at − now ≥ exec_safety_margin` (§8.2), otherwise `APEX-027`;
+(e) the record is not `FENCED` (`APEX-072`).
+
+### 5.8 EXEC_ACK / EXEC_REJ (Acceptor → Initiator)
 
 ```json
 {
-  "message_type": "LOCK_ACK",
-  "body": {
-    "lock_reference": "<UUID v7 — unique reference for this specific lock>",
-    "locked_amount": {
-      "value": "1500.00",
-      "currency": "USD"
-    },
-    "available_balance_after_lock": "3240.50",
-    "lock_expires_at": "2024-11-15T14:25:45.123456Z",
-    "lock_status": "GRANTED | PARTIAL | DENIED",
-    "partial_lock_reason": null,
-    "custodian_attestation": {
-      "attestation_id": "<UUID v7>",
-      "signature": "<Ed25519 signature over lock_reference + locked_amount + lock_expires_at>",
-      "signing_key_id": "<key fingerprint>"
-    }
-  }
-}
-```
-
-### 5.4 Lock Rejection (LOCK_REJ)
-
-```json
-{
-  "message_type": "LOCK_REJ",
-  "body": {
-    "rejection_code": "INSUFFICIENT_FUNDS | ACCOUNT_FROZEN | DAILY_LIMIT_EXCEEDED | AML_HOLD | ACCOUNT_NOT_FOUND | CURRENCY_MISMATCH | ...",
-    "rejection_message": "Human-readable description",
-    "retry_permitted": false,
-    "retry_after_seconds": null,
-    "available_balance": "230.00",
-    "daily_limit_remaining": null
-  }
-}
-```
-
-### 5.5 Execute Request (EXEC_REQ)
-
-```json
-{
-  "message_type": "EXEC_REQ",
-  "body": {
-    "lock_reference": "<UUID v7 — from LOCK_ACK>",
-    "lock_attestation": "<custodian_attestation from LOCK_ACK>",
-    "crediting_account": {
-      "account_identifier": "<IBAN | account_number | crypto_address>",
-      "account_type": "IBAN | BBAN | CRYPTO | VIRTUAL",
-      "currency": "<ISO 4217 or crypto ticker>",
-      "institution_id": "<BIC>"
-    },
-    "amount": {
-      "value": "1500.00",
-      "currency": "USD"
-    },
-    "fx_conversion": null,
-    "settlement_instruction": {
-      "settlement_method": "RTGS | DNS | CRYPTO_ON_CHAIN | INTERNAL",
-      "settlement_date": "2024-11-15",
-      "settlement_window": "IMMEDIATE | SAME_DAY | T1 | T2"
-    },
-    "remittance_information": {
-      "structured": {
-        "creditor_reference_type": "SCOR | RADM | ...",
-        "creditor_reference": "INV-2024-001234"
-      },
-      "unstructured": "Payment for invoice INV-2024-001234"
-    }
-  }
-}
-```
-
-### 5.6 Execute Acknowledgement (EXEC_ACK)
-
-```json
-{
-  "message_type": "EXEC_ACK",
-  "body": {
-    "execution_reference": "<UUID v7>",
-    "credited_amount": {
-      "value": "1500.00",
-      "currency": "USD"
-    },
-    "creditor_balance_after": "5750.00",
-    "executed_at": "2024-11-15T14:23:46.789012Z",
-    "execution_proof": {
-      "proof_id": "<UUID v7>",
+  "execution_reference": "<UUIDv7>",
+  "credited_amount": { "value": "1500.00", "currency": "USD" },
+  "executed_at": "2026-03-15T14:23:46.789012Z",
+  "execution_proof": {
+    "claims": {
+      "type": "EXECUTION",
       "proof_type": "LEDGER_ENTRY | BLOCKCHAIN_TX_HASH | SETTLEMENT_RECEIPT",
-      "proof_data": "<ledger entry hash or blockchain tx hash>",
-      "signature": "<Ed25519 signature over execution_reference + credited_amount + executed_at>",
-      "signing_key_id": "<key fingerprint>"
-    }
-  }
-}
-```
-
-### 5.7 Confirm Request (CONFIRM_REQ)
-
-```json
-{
-  "message_type": "CONFIRM_REQ",
-  "body": {
-    "lock_reference": "<UUID v7>",
-    "execution_reference": "<UUID v7>",
-    "execution_proof": "<from EXEC_ACK>",
-    "commit_instruction": "COMMIT_DEBIT",
-    "final_amount": {
-      "value": "1500.00",
-      "currency": "USD"
-    }
-  }
-}
-```
-
-### 5.8 Commit Receipt (COMMIT_RCPT)
-
-```json
-{
-  "message_type": "COMMIT_RCPT",
-  "body": {
-    "commit_reference": "<UUID v7>",
-    "committed_at": "2024-11-15T14:23:47.001234Z",
-    "debitor_balance_after": "3240.50",
-    "settlement_reference": "<clearing house reference>",
-    "commit_attestation": {
-      "attestation_id": "<UUID v7>",
-      "signature": "<Ed25519 signature over all references + committed_at>",
-      "signing_key_id": "<key fingerprint>"
+      "proof_data": "<ledger entry hash or chain tx hash>",
+      "...": "..."
     },
-    "receipt_for_customer": {
-      "transaction_id": "<UUID v7>",
-      "amount": "1500.00",
-      "currency": "USD",
-      "merchant": "Acme Electronics",
-      "timestamp": "2024-11-15T14:23:47.001234Z",
-      "auth_code": "<6-char alphanumeric>",
-      "last_four": "4242"
-    }
+    "signing_key_id": "...",
+    "signature": "..."
   }
 }
 ```
 
-### 5.9 State Query (STATE_QRY)
+`EXEC_REJ` has the same shape as `LOCK_REJ` (§5.6). Beneficiary balances MUST NOT be disclosed.
+
+### 5.9 CONFIRM_REQ → COMMIT_RCPT / CONFIRM_REJ (→ Custodian)
+
+`CONFIRM_REQ` body:
 
 ```json
 {
-  "message_type": "STATE_QRY",
-  "body": {
-    "query_transaction_id": "<UUID v7>",
-    "query_idempotency_key": "<SHA3-256>",
-    "querying_institution": "<BIC>",
-    "reason": "TIMEOUT_RESOLUTION | RECONCILIATION | DISPUTE | AUDIT",
-    "known_last_state": "EXECUTE_PENDING",
-    "known_last_state_at": "2024-11-15T14:23:45.000000Z"
-  }
+  "lock_reference": "<UUIDv7>",
+  "execution_proof": { "claims": { "type": "EXECUTION", "...": "..." }, "signing_key_id": "...", "signature": "..." },
+  "final_amount": { "value": "1500.00", "currency": "USD" }
 }
 ```
 
-### 5.10 State Response (STATE_RSP)
+The custodian MUST verify the execution proof signature against the acceptor's registered key. It MUST check that `claims.lock_reference` and `claims.transaction_id` match the lock (`APEX-040`) and that `final_amount` equals `claims.amount` and does not exceed the locked amount (`APEX-042`). If the lock is `LOCKED` and unexpired, the custodian debits `final_amount`, releases any remainder, and replies with `COMMIT_RCPT`:
 
 ```json
 {
-  "message_type": "STATE_RSP",
-  "body": {
-    "queried_transaction_id": "<UUID v7>",
-    "current_state": "EXECUTED",
-    "state_history": [
-      {
-        "state": "INITIATED",
-        "entered_at": "2024-11-15T14:23:44.000000Z",
-        "actor": "<institution_id>"
-      },
-      {
-        "state": "LOCKED",
-        "entered_at": "2024-11-15T14:23:44.500000Z",
-        "actor": "<institution_id>"
-      },
-      {
-        "state": "EXECUTED",
-        "entered_at": "2024-11-15T14:23:46.789012Z",
-        "actor": "<institution_id>"
-      }
-    ],
-    "execution_proof": "<from EXEC_ACK if applicable>",
-    "response_attestation": {
-      "signature": "<Ed25519 over current_state + queried_transaction_id>",
-      "signing_key_id": "<key fingerprint>"
-    }
+  "commit_reference": "<UUIDv7>",
+  "committed_at": "2026-03-15T14:23:47.001234Z",
+  "settlement_reference": "<clearing reference or null>",
+  "commit_attestation": { "claims": { "type": "COMMIT", "...": "..." }, "signing_key_id": "...", "signature": "..." },
+  "receipt_for_customer": {
+    "transaction_id": "<UUIDv7>",
+    "amount": { "value": "1500.00", "currency": "USD" },
+    "merchant": "Acme Electronics",
+    "timestamp": "2026-03-15T14:23:47.001234Z",
+    "auth_code": "A1B2C3",
+    "masked_account": "****4242"
   }
 }
 ```
 
-### 5.11 Compensation Request (COMP_REQ)
+If the lock is already `COMMITTED` with the same `execution_reference`, the custodian returns the original `COMMIT_RCPT`, whoever the sender is (§9.2). If the lock is `RELEASED` or `EXPIRED`, it replies `CONFIRM_REJ` with `APEX-026` or `APEX-025`.
+
+### 5.10 STATE_QRY / STATE_RSP
+
+`STATE_QRY` body:
 
 ```json
 {
-  "message_type": "COMP_REQ",
-  "body": {
-    "compensation_reason": "TIMEOUT_NO_EXECUTION | EXECUTION_FAILED | SAGA_PARTIAL_FAILURE | CUSTOMER_CANCEL | FRAUD_DETECTED",
-    "compensation_type": "LOCK_RELEASE | CREDIT_REVERSAL | FULL_UNWIND",
-    "lock_reference": "<UUID v7 or null>",
-    "execution_reference": "<UUID v7 or null>",
-    "original_amount": {
-      "value": "1500.00",
-      "currency": "USD"
-    },
-    "compensation_deadline": "2024-11-15T14:30:00.000000Z",
-    "saga_context": {
-      "saga_id": "<UUID v7>",
-      "completed_legs": [1, 2],
-      "failed_leg": 3,
-      "total_legs": 4
-    }
-  }
+  "query_transaction_id": "<UUIDv7>",
+  "query_idempotency_key": "<64 hex>",
+  "reason": "TIMEOUT_RESOLUTION | RECONCILIATION | DISPUTE | AUDIT",
+  "fence": true
 }
 ```
 
-### 5.12 CDP Acknowledgement (CDP_ACK)
-
-This is the application-level acknowledgement that goes beyond TCP ACK. It confirms that the message was not merely received at the network layer, but was *processed and persisted* by the application.
+`STATE_RSP` body:
 
 ```json
 {
-  "message_type": "CDP_ACK",
-  "body": {
-    "acknowledged_envelope_id": "<UUID v7>",
-    "acknowledged_message_type": "LOCK_REQ",
-    "acknowledgement_type": "RECEIVED | PROCESSED | PERSISTED | REJECTED",
-    "persistence_confirmation": {
-      "database_commit_id": "<UUID v7>",
-      "persisted_at": "2024-11-15T14:23:44.200000Z"
-    },
-    "processing_result": "SUCCESS | QUEUED | DUPLICATE_DETECTED | VALIDATION_FAILED",
-    "duplicate_info": null,
-    "acknowledgement_signature": "<Ed25519 signature>",
-    "signing_key_id": "<key fingerprint>"
-  }
+  "queried_transaction_id": "<UUIDv7>",
+  "participant_role": "CUSTODIAN",
+  "participant_state": "LOCKED",
+  "fenced_now": false,
+  "lock_expires_at": "2026-03-15T14:38:45.123456Z",
+  "attestations": [ { "claims": { "type": "LOCK", "...": "..." }, "signing_key_id": "...", "signature": "..." } ],
+  "state_attestation": { "claims": { "type": "STATE", "...": "..." }, "signing_key_id": "...", "signature": "..." }
 }
 ```
+
+`attestations` contains every attestation the responder has issued or received for the transaction: lock, execution, commit. A responder MUST answer only parties named in the transaction record, a registered DRN, or a querier that presents the matching `query_idempotency_key`. For anyone else it MUST reply `NO_RECORD`, so that the existence of a transaction does not leak.
+
+### 5.11 COMP_REQ / COMP_ACK
+
+`COMP_REQ` body:
+
+```json
+{
+  "compensation_type": "LOCK_RELEASE | CREDIT_REVERSAL",
+  "compensation_reason": "EXECUTION_REJECTED | CONFIRM_REJECTED | UNCERTAIN_RESOLUTION | SAGA_PARTIAL_FAILURE | CUSTOMER_CANCEL | FRAUD_DETECTED",
+  "lock_reference": "<UUIDv7 or null>",
+  "execution_reference": "<UUIDv7 or null>",
+  "original_amount": { "value": "1500.00", "currency": "USD" },
+  "saga_context": null
+}
+```
+
+`COMP_ACK` body:
+
+```json
+{
+  "result": "COMPENSATED | NOT_APPLICABLE | FAILED",
+  "participant_state": "RELEASED",
+  "error_code": null,
+  "compensated_at": "2026-03-15T14:24:10.000000Z"
+}
+```
+
+`COMPENSATED` means the effect has been undone, now or by an earlier request. `NOT_APPLICABLE` means there was nothing to undo (`NO_RECORD` → the responder MUST fence). `FAILED` is definitive; it is never transient, because transient faults show up as CDP failures and are retried. `FAILED` covers cases such as a settled credit or a beneficiary account that has been closed.
+
+### 5.12 CDP_ACK
+
+```json
+{
+  "acknowledged_envelope_id": "<UUIDv7>",
+  "acknowledged_message_type": "LOCK_REQ",
+  "acknowledgement_type": "PERSISTED | REJECTED | RECEIVED | PROCESSED",
+  "processing_result": "SUCCESS | DUPLICATE_DETECTED | QUEUED | VALIDATION_FAILED",
+  "persisted_at": "2026-03-15T14:23:44.200000Z",
+  "error_code": null
+}
+```
+
+### 5.13 Other Messages
+
+| Type | Direction | Body (summary) |
+|---|---|---|
+| `APEX_ERROR` | any → any | `error_code`, `message`, `offending_envelope_id` — protocol-level failure (paired with `CDP_ACK REJECTED`) |
+| `STATUS_PING` / `STATUS_PONG` | any ↔ any | `nonce` / `nonce`, `node_time`, `connectivity` — health and clock check |
+| `FX_LOCK_REQ` / `FX_LOCK_ACK` | Initiator ↔ FX provider | source/target currency, amount; `fx_lock_reference`, `rate` (string), `rate_expires_at`, FX attestation |
+| `RECON_REQ` / `RECON_RSP` | peer ↔ peer | `settlement_date`; list of `{transaction_id, local_state, amount, reference}` |
+| `DRN_RULING` | DRN → parties | `RULING` attestation plus the required compensation instructions |
+| `AUDIT_CHECKPOINT` / `AUDIT_COSIGN` | node ↔ Witness | `log_id`, `entry_count`, `head_hash` / witness signature over the same |
 
 ---
 
-## 6. Idempotency & Deduplication Engine
+## 6. Idempotency & Deduplication
 
-### 6.1 The Idempotency Key
+APEX separates two problems that v1.0 conflated:
 
-The idempotency key is a SHA3-256 hash computed deterministically from the *business parameters* of the transaction, independent of any assigned transaction ID. This ensures that even if the initiating system assigns a different UUID on retry (due to system restart or state loss), the acceptor can still detect the duplicate.
+| Mechanism | Detects | Key | Result on repeat |
+|---|---|---|---|
+| **Idempotency key** | The *same* transaction retried by a system (F1–F5) | Random, persisted by the initiator | The cached response, silently |
+| **Business fingerprint** | A *new* transaction with the same business content (F7) | Deterministic hash | `APEX-011` unless explicitly overridden |
 
-**Components of the Idempotency Key Input (ordered, pipe-delimited):**
+### 6.1 Idempotency Key
 
-```
-SHA3-256(
-  debiting_account_identifier    |
-  crediting_account_identifier   |
-  amount_value                   |
-  amount_currency                |
-  purpose_reference              |
-  initiating_institution_id      |
-  date_bucket                    |  <- YYYY-MM-DD, prevents cross-day collisions for recurring payments
-  merchant_terminal_id           |  <- or empty string if absent
-  customer_initiated_at_truncated_to_minute  <- truncated to minute to allow for clock drift
-)
-```
+The idempotency key is 32 bytes from a CSPRNG, encoded as 64 lowercase hex characters. The Initiator generates it once per transaction, persists it before first use (§3.4), and sends it unchanged on every message of that transaction. This includes compensations and confirms relayed by the Acceptor (§9.2).
+
+Being unguessable, the key also acts as a capability: a party that holds it is party to the transaction. This is why `STATE_QRY` and fencing depend on it (§5.10, §8.4).
 
 ### 6.2 Idempotency Store Requirements
 
-All APEX-conformant acceptors MUST maintain an idempotency store with the following characteristics:
+A receiver MUST:
 
-1. **Durability:** The store MUST be written to durable storage (WAL-committed) before returning CDP_ACK with `PERSISTED`
-2. **Retention:** Idempotency records MUST be retained for a minimum of 72 hours from the transaction's terminal state
-3. **Lookup:** O(1) average lookup time by idempotency key
-4. **Atomicity:** The idempotency record and the transaction record MUST be written in the same atomic database transaction
+1. **Scope** records by `(sender.institution_id, idempotency_key, message_type)`.
+2. **Store** with each record: `H(JCS(body))` (the payload hash), `transaction_id`, and the response body.
+3. **Write atomically**: the idempotency record, the business effect (ledger entries, lock records) and the audit entry MUST be committed in *one* durable database transaction before `CDP_ACK PERSISTED` is sent. This is what turns F3 into either F2 or F4.
+4. **Retain** records for at least 72 hours after the transaction reaches a terminal local state, and never for less than the longest lock plus 24 hours.
+5. **Look up** by key in O(1) average time.
 
-### 6.3 Idempotency Response Behavior
+### 6.3 Behaviour on a Repeated Key
 
-When an acceptor receives a message whose idempotency key matches an existing record:
+| Condition | Response |
+|---|---|
+| Same scope, *different* payload hash | `APEX-014`; nothing processed |
+| Same scope, same payload, and the local record has not since advanced past this message's effect | Cached response body; `CDP_ACK` with `DUPLICATE_DETECTED` |
+| Same scope, same payload, but the record has since reached a terminal state *caused by a later message* | `APEX-012` (committed) or `APEX-013` (released / expired / reversed), with the current state |
+| Key is known but the `transaction_id` differs | `APEX-014` |
 
-| Existing State | Incoming Message Type | Required Response |
-|---|---|---|
-| `INITIATED` → `LOCKED` | `LOCK_REQ` | Return cached `LOCK_ACK` immediately |
-| `LOCKED` → `EXECUTED` | `EXEC_REQ` | Return cached `EXEC_ACK` immediately |
-| `EXECUTED` → `COMMITTED` | `CONFIRM_REQ` | Return cached `COMMIT_RCPT` immediately |
-| `ROLLED_BACK` | Any | Return `IDEMPOTENCY_TERMINAL_ROLLBACK` error |
-| `COMMITTED` | Any non-query | Return `IDEMPOTENCY_TERMINAL_COMMIT` error |
-| In-progress | Same message | Return current state; do not re-process |
+Example: if a `LOCK_REQ` is repeated while the lock is `LOCKED`, the custodian returns the cached `LOCK_ACK`. If the same `LOCK_REQ` arrives after the lock has been `RELEASED`, it gets `APEX-013`. It must not get a stale `LOCK_ACK`, because that would lead the initiator to execute against a dead lock.
 
-### 6.4 Content-Based Deduplication
+### 6.4 Business Fingerprint (F7)
 
-Beyond idempotency keys, APEX mandates a content-based deduplication check for a trailing window of 24 hours. This catches the failure mode (Class F7) where a retry system assigns a *new* UUID but the business parameters are identical, indicating a user-initiated duplicate rather than a system retry.
+```
+business_fingerprint = H( JCS({
+  "initiator":          <initiator institution_id>,
+  "debiting_account":   <account_identifier>,
+  "crediting_account":  <account_identifier>,
+  "amount":             {"value": ..., "currency": ...},
+  "purpose_reference":  <purpose.reference or "">,
+  "terminal_id":        <merchant.terminal_id or "">
+}) )
+```
 
-When content-based deduplication detects a match:
-- Return `DUPLICATE_BUSINESS_TRANSACTION` error with reference to the original transaction
-- Include the original transaction's state and partial receipt data
-- Log the duplicate attempt with full forensic detail for fraud analysis
+* The Initiator MUST check the fingerprint against its own non-`ROLLED_BACK` transactions within the *dedup window* before sending `LOCK_REQ`. The default window is 120 s for card-present payments and 24 h for credit transfers; an institution MAY configure other values.
+* Custodians MAY run the same check on `LOCK_REQ`.
+* On a match, the payment is refused with `APEX-011`. The response names the original `transaction_id` and its state. It does **not** refuse silently, because legitimate repeats (two identical coffees) exist. The Initiator MAY resubmit with `body.duplicate_override = {"reason": "CUSTOMER_CONFIRMED_REPEAT", "original_transaction_id": "..."}`. Every override MUST be audit-logged for fraud analysis.
 
 ---
 
 ## 7. Confirmed Delivery Protocol (CDP)
 
-TCP guarantees delivery to the socket buffer. It offers no guarantee that the receiving *application* has processed, validated, or persisted the message. APEX CDP extends acknowledgement semantics to the application layer.
+A TCP ACK only shows that bytes reached a socket buffer. A CDP_ACK shows that the *application* validated the message and durably persisted its effect.
 
-### 7.1 CDP Flow
+### 7.1 Receive Pipeline
 
-```
-Sender                                    Receiver
-  │                                          │
-  │──── [TCP SYN, TLS Handshake] ──────────►│
-  │◄─── [TCP ACK, TLS Complete] ────────────│
-  │                                          │
-  │──── APEX Message (envelope_id: X) ─────►│
-  │◄─── TCP ACK (kernel-level only) ────────│  ← NOT sufficient
-  │                                          │
-  │                                          │ [Application validates]
-  │                                          │ [Database WAL commit]
-  │◄─── CDP_ACK (ack_type: PERSISTED) ──────│  ← Required
-  │                                          │
-  │ [Sender removes from retry queue]        │
-  │ [Advances local state machine]           │
-```
+A receiver MUST process every inbound envelope in this order. The first failing step decides the outcome.
 
-### 7.2 CDP Timeout and Re-send
-
-If a CDP_ACK is not received within `cdp_ack_timeout_ms` (as specified in the envelope's `delivery` block):
-
-1. The sender re-transmits the *identical* message (same `envelope_id`, same `transaction_id`, same `idempotency_key`)
-2. Re-transmission follows the `retry_policy` backoff schedule
-3. After `max_attempts` without CDP_ACK, the transaction is placed into `UNCERTAIN` state
-4. The Uncertainty Resolution Framework (§8) is invoked
-
-### 7.3 CDP_ACK Types
-
-| Type | Meaning | Sender Action |
+| # | Check | On failure |
 |---|---|---|
-| `RECEIVED` | Message arrived at application layer; processing not yet begun | Await `PROCESSED` or timeout |
-| `PROCESSED` | Message validated and accepted; persistence in progress | Await `PERSISTED` or timeout |
-| `PERSISTED` | Message durably written; processing complete | Advance state machine; no retry needed |
-| `REJECTED` | Message rejected for protocol or validation reasons | Do NOT retry same message; examine rejection reason |
+| 1 | JSON parses; envelope schema valid | `APEX-001` |
+| 2 | `apex_version` compatible | `APEX-006` |
+| 3 | `message_type` known | `APEX-004` |
+| 4 | `recipient.institution_id` is self | `APEX-005` |
+| 5 | `now ≤ expires_at + skew` | `APEX-002` |
+| 6 | `created_at ≤ now + skew` | `APEX-007` |
+| 7 | Signature valid; `signing_key_id` registered to `sender.institution_id`, unexpired, unrevoked | `APEX-003` |
+| 8 | Envelope cache: unseen ID → continue; seen ID with identical signature → **replay cached CDP_ACK and response**; seen ID with a different signature → `APEX-008` | as stated |
+| 9 | Body schema valid | `APEX-009` |
+| 10 | Idempotency (§6.3) | as stated |
+| 11 | Business processing + atomic persistence (§6.2) | business rejection messages |
 
-### 7.4 CDP_ACK Deduplication
+Failures at steps 1–9 return `CDP_ACK REJECTED` plus `APEX_ERROR`. Nothing is persisted except the envelope-cache entry at step 8, so retransmitting the same envelope cannot fix them. Business rejections (`LOCK_REJ`, `EXEC_REJ`, `CONFIRM_REJ`) are *successful* processing: they are persisted, cached and acknowledged `PERSISTED`.
 
-The receiver MUST respond with CDP_ACK to *every* copy of a re-transmitted message, even if the idempotency store already holds the result. This is critical: the sender may have missed a previous CDP_ACK. The CDP_ACK for a duplicate MUST return `processing_result: DUPLICATE_DETECTED` and MUST include the original processing result.
+The envelope cache MUST keep each entry until `expires_at + skew`.
+
+### 7.2 Flow
+
+```
+Sender                                         Receiver
+  │── APEX envelope (envelope_id X) ──────────────►│
+  │◄── TCP ACK (kernel) ───────────────────────────│   not sufficient
+  │                                                │   steps 1–10, then
+  │                                                │   one atomic DB commit
+  │◄── CDP_ACK(PERSISTED) + business response ─────│   required
+  │  [stop retransmitting X; advance state machine]│
+```
+
+### 7.3 Retransmission
+
+If no final CDP_ACK (`PERSISTED` or `REJECTED`) arrives within `cdp_ack_timeout_ms`, the sender:
+
+1. Retransmits the **byte-identical** envelope (same `envelope_id`, same signature) after a delay of `min(max_delay_ms, initial_delay_ms × 2^(attempt−1)) × (1 ± jitter_factor)`.
+2. Stops when `max_attempts` is reached or `expires_at` would pass. The transaction then moves to `UNCERTAIN` (`APEX-061`).
+
+`RECEIVED` and `PROCESSED` are OPTIONAL progress hints (for example over a streaming transport). They do not stop retransmission.
+
+### 7.4 No Acknowledgement Regress
+
+`CDP_ACK`, `APEX_ERROR` and business *responses* (`*_ACK`, `*_REJ`, `COMMIT_RCPT`, `STATE_RSP`, `COMP_ACK`) are never themselves CDP-acknowledged. If a response is lost, the sender recovers it by retransmitting the request, which returns the cached response (§6.3), or with `STATE_QRY`.
+
+### 7.5 Duplicate Acknowledgement
+
+A receiver MUST answer *every* copy of a retransmitted message, because the sender may have missed the previous CDP_ACK. Copies after the first carry `processing_result: DUPLICATE_DETECTED` together with the original business response.
+
+### 7.6 HTTP Binding (normative for HTTP transports)
+
+* `POST /apex/v1/messages`, `Content-Type: application/apex+json`, body = the envelope.
+* Synchronous response `200 OK` with body `{"cdp_ack": <envelope>, "response": <envelope or null>}`.
+* `202 Accepted` with `processing_result: QUEUED`: the business response will arrive later by `POST` to the sender's own endpoint.
+* HTTP status codes other than 200/202 are treated as *no CDP_ACK* (retransmit). They are never treated as a rejection.
 
 ---
 
-## 8. Timeout & Uncertainty Resolution Framework
+## 8. Timeouts & Uncertainty Resolution
 
-### 8.1 Hierarchical Timeout Tiers
+### 8.1 Timeout Tiers
+
+| Tier | Parameter | Default | Range |
+|---|---|---|---|
+| T1 | Terminal "processing" indicator | 200 ms | ≤ 200 ms |
+| T2 | `cdp_ack_timeout` (per attempt) | 5 s | 1 – 30 s |
+| T3 | `phase_timeout` (LOCK, EXECUTE or CONFIRM) | 30 s | 10 – 120 s |
+| T4 | `transaction_completion_timeout` | 120 s | 30 – 300 s |
+| T4′ | `customer_wait_limit` (terminals, §11.1) | 60 s | 15 – 120 s |
+| T5 | `resolution_window` (before `ESCALATED`) | 300 s | 60 s – 1 h |
+| T6 | `exec_safety_margin` | 60 s | ≥ 30 s |
+| T7 | `lock_duration` | 900 s | 480 s – 2 h |
+| T8 | Settlement window | scheme-defined | hours – 2 days |
+| — | Clock skew tolerance | 5 s | ≤ 5 s |
+
+### 8.2 Required Inequalities
+
+Let `B = max_attempts × cdp_ack_timeout + Σ_{i=1}^{max_attempts−1} min(max_delay, initial_delay × 2^(i−1)) × (1 + jitter_factor)` (the worst-case CDP budget). Every configuration MUST satisfy:
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│  TIER 1: TERMINAL DISPLAY TIMEOUT          500 ms - 2 s     │
-│  POS/ATM local display; no network yet                       │
-├─────────────────────────────────────────────────────────────┤
-│  TIER 2: CDP ACK TIMEOUT                   2 s - 30 s       │
-│  Per-message application acknowledgement                     │
-├─────────────────────────────────────────────────────────────┤
-│  TIER 3: PHASE COMPLETION TIMEOUT          30 s - 120 s     │
-│  Complete phase (LOCK, EXECUTE, CONFIRM) must finish         │
-├─────────────────────────────────────────────────────────────┤
-│  TIER 4: TRANSACTION COMPLETION TIMEOUT    120 s - 300 s    │
-│  Entire transaction (all phases) must reach terminal state   │
-├─────────────────────────────────────────────────────────────┤
-│  TIER 5: LOCK HOLD MAXIMUM                 15 min - 2 hr    │
-│  Maximum duration a fund lock may be held                    │
-├─────────────────────────────────────────────────────────────┤
-│  TIER 6: SETTLEMENT WINDOW                 hours - 2 days   │
-│  Time from authorization to settlement clearing              │
-└─────────────────────────────────────────────────────────────┘
+(1)  B ≤ phase_timeout
+(2)  3 × phase_timeout ≤ transaction_completion_timeout
+(3)  transaction_completion_timeout + resolution_window + exec_safety_margin ≤ lock_duration
+(4)  B ≤ envelope lifetime (expires_at − created_at) ≤ 300 s
 ```
 
-### 8.2 The UNCERTAIN State Protocol
+With the defaults, B = 4×5 + (0.5+1+2)×1.3 = 24.55 s. Checking each inequality: (1) 24.55 ≤ 30; (2) 90 ≤ 120; (3) 120+300+60 = 480 ≤ 900; (4) 24.55 ≤ 60 ≤ 300. Implementations MUST refuse to start with a configuration that violates any of these.
 
-Upon entering `UNCERTAIN` state, the following procedure is MANDATORY:
+Inequality (3) guarantees that a lock outlives every forward-recovery attempt. It is the precondition for the confirm guarantee of §9.2.
 
-**Step 1 — Query All Known Participants (T+0)**
-Send `STATE_QRY` to every institution that was addressed during the transaction. Queries are sent in parallel. Maximum query timeout: 60 seconds.
+### 8.3 Uncertainty Resolution Procedure
 
-**Step 2 — Evaluate Responses**
+When it enters `UNCERTAIN`, the Initiator MUST:
 
-| Scenario | Action |
-|---|---|
-| All parties report `NO_RECORD` | Transaction never started at any party → safe to retry |
-| Debiting custodian reports `LOCKED`; acceptor reports `NO_RECORD` | Execute instruction was never received → re-send EXEC_REQ with original idempotency key |
-| Debiting custodian reports `LOCKED`; acceptor reports `EXECUTED` | Confirmation was lost → re-send CONFIRM_REQ |
-| Debiting custodian reports `COMMITTED`; receipt exists | Transaction succeeded → return success; no retry |
-| Partial responses (some parties unreachable) | Escalate to Tier-2 resolution after 60-second wait |
+1. **Query** the custodian with `STATE_QRY(fence=true)` and, if an `EXEC_REQ` may have been sent, the acceptor with `STATE_QRY(fence=false)`. Queries are independent and SHOULD be sent in parallel.
+2. **Decide** using the table below. Attestations returned in `STATE_RSP` MUST be verified before they are relied on.
+3. **Repeat** with backoff while any required party is unreachable. If `resolution_window` elapses, move to `ESCALATED` and hand the transaction to the DRN.
 
-**Step 3 — Tier-2 Resolution (if Step 2 inconclusive)**
-Engage a designated Dispute Resolution Node (DRN) — a mutually-trusted third party registered with both institutions. The DRN queries all parties and issues a binding resolution instruction.
+| Custodian | Acceptor | Decision |
+|---|---|---|
+| `NO_RECORD` → now `FENCED` | (not needed — without a lock no valid execution can exist) | → `ROLLED_BACK` |
+| `REJECTED` | — | → `ROLLED_BACK` |
+| `COMMITTED` | any | → `COMMITTED` (store the commit attestation) |
+| `LOCKED` | `EXECUTED` | → `EXECUTED`, then confirm |
+| `LOCKED` | `NO_RECORD` | If `lock_expires_at − now > exec_safety_margin` → `LOCKED` (re-send an `EXEC_REQ` with the identical body and idempotency key; if the original already arrived, the cached result is returned). Otherwise re-query the acceptor with `fence=true`: `FENCED` → `COMPENSATING(LOCK_RELEASE)`; `EXECUTED` → `EXECUTED` |
+| `LOCKED` | `REJECTED`, `REVERSED`, `FENCED` | → `COMPENSATING(LOCK_RELEASE)` |
+| `RELEASED`, `EXPIRED` | `EXECUTED` | → `COMPENSATING(CREDIT_REVERSAL)` |
+| `RELEASED`, `EXPIRED` | `NO_RECORD` (re-query with `fence=true`), `REJECTED`, `REVERSED`, `FENCED` | → `ROLLED_BACK` |
+| `FENCED` | — | → `ROLLED_BACK` |
+| unreachable | any | Retry; on `resolution_window` → `ESCALATED` |
+| reachable | unreachable, and the decision depends on it | Retry; on `resolution_window` → `ESCALATED` |
 
-**Step 4 — Fail-Safe Compensation**
-If resolution cannot be achieved within `transaction_completion_timeout`, issue `COMP_REQ` with reason `TIMEOUT_NO_EXECUTION`. The principle of Definite Resolution (Axiom I) requires eventual `ROLLED_BACK` if `COMMITTED` cannot be confirmed.
+Responses that conflict with each other or with held attestations (for example, a custodian reporting `NO_RECORD` while the initiator holds a valid lock attestation) MUST be escalated immediately with `APEX-071`.
+
+### 8.4 Fencing
+
+A `STATE_QRY` with `fence=true` that finds `NO_RECORD` MUST atomically create a `FENCED` tombstone for `(transaction_id, idempotency_key)`. Any later message for that transaction (a late `LOCK_REQ` or `EXEC_REQ`) is then refused with `APEX-072`. Fencing is what makes a `NO_RECORD` answer *final* (F9). Without it, a delayed request could create a lock after the initiator has decided the transaction rolled back.
+
+A fence only takes effect when the `query_idempotency_key` matches the transaction's key. Because the key is unguessable, a third party cannot fence other people's transactions (§6.1).
 
 ---
 
-## 9. Two-Phase Commit with Saga Compensation
+## 9. Hybrid Atomicity: Lock-Execute-Confirm and Sagas
 
-### 9.1 Why Pure 2PC Is Insufficient for Distributed Finance
+### 9.1 Lock-Execute-Confirm
 
-Traditional Two-Phase Commit (2PC) requires all participants to hold locks during the prepare phase. In financial systems spanning multiple institutions, holding cross-institutional locks for more than a few hundred milliseconds creates unacceptable latency and deadlock risk. APEX employs a *hybrid* approach: 2PC within a single institution's domain, and Saga compensation across institutional boundaries.
-
-### 9.2 The APEX Saga Pattern
-
-A saga is a sequence of local transactions, each of which publishes events or sends messages that trigger the next step. Each step has a corresponding *compensating transaction* that semantically (though not always technically) undoes the effect of the forward transaction.
+A single-hop payment is a Try-Confirm/Cancel protocol across two institutions:
 
 ```
-Saga: International Wire Transfer
-─────────────────────────────────
-Leg 1: Debit originator account (Originating Bank)
-  Compensating: Credit originator account
-
-Leg 2: Debit correspondent account (Originating Bank → Correspondent)
-  Compensating: Credit correspondent account
-
-Leg 3: Credit correspondent account (Correspondent → Beneficiary Bank)
-  Compensating: Debit correspondent account
-
-Leg 4: Credit beneficiary account (Beneficiary Bank)
-  Compensating: Debit beneficiary account
+PHASE 1 LOCK     Initiator ──LOCK_REQ────► Custodian  reserves funds, signs LOCK attestation
+PHASE 2 EXECUTE  Initiator ──EXEC_REQ────► Acceptor   verifies attestation offline, credits, signs EXECUTION proof
+PHASE 3 CONFIRM  Initiator ──CONFIRM_REQ─► Custodian  verifies proof, debits, signs COMMIT attestation
 ```
 
-### 9.3 Saga Rollback Ordering
+Pure two-phase commit is not used between institutions, because holding cross-institution database locks causes blocking and deadlocks. Each institution commits locally and atomically (§6.2), and the protocol coordinates the results.
 
-When leg N fails, legs N-1, N-2, ... 1 are compensated in *reverse order*. Each compensation MUST complete successfully before the preceding leg is compensated. A compensation failure enters `DISPUTED` state and requires human intervention or DRN arbitration.
+### 9.2 The Lock Guarantee and Acceptor-Side Confirm
 
-### 9.4 Saga Timeout Management
+These two rules close the F8/F10 gap, where a credit is executed and the lock then expires before anyone confirms it:
 
-Each leg carries its own timeout tier. The saga-level timeout is the sum of all leg timeouts plus a coordination buffer:
+1. **A lock attestation is a payment guarantee.** A custodian that signs a `LOCK` attestation MUST honour a valid `CONFIRM_REQ` (§5.9) for it that arrives before `lock_expires_at`, from *any* sender. It MUST NOT release or expire the lock early for any reason other than a valid `COMP_REQ(LOCK_RELEASE)` carrying the transaction's idempotency key.
+2. **Any holder of an execution proof may confirm.** If an acceptor has held an `EXECUTED` record for longer than `phase_timeout` without seeing a commit, it SHOULD send `CONFIRM_REQ` itself, reusing the transaction's idempotency key. If the confirm is rejected because the lock is `EXPIRED` or `RELEASED`, the acceptor MUST reverse its own credit (→ `REVERSED`).
+
+Inequality (3) of §8.2 means the lock is still live throughout the initiator's own recovery period. The acceptor-side confirm covers the case where the initiator never recovers.
+
+### 9.3 Partial Capture
+
+`final_amount` MAY be less than the locked amount. Examples are an ATM partial dispense, fuel pre-authorisation, or a hotel incidentals hold. The custodian debits `final_amount` and releases the rest in the same atomic commit. The execution proof amount MUST equal `final_amount`.
+
+### 9.4 Multi-Leg Sagas
+
+A *saga* is an ordered list of legs. Each leg is a local, atomic, idempotent step at one institution, paired with a compensating step.
 
 ```
-saga_timeout = Σ(leg_i_timeout) + (n_legs × coordination_buffer_seconds)
+Saga: international wire (originator → beneficiary via one correspondent)
+Leg 1  Originating bank:  debit originator account, credit correspondent nostro
+       compensate:        reverse both entries
+Leg 2  Correspondent:     debit originating bank vostro, credit beneficiary bank vostro
+       compensate:        reverse both entries
+Leg 3  Beneficiary bank:  debit correspondent nostro, credit beneficiary account
+       compensate:        reverse both entries (fails definitively if the beneficiary account is closed)
 ```
 
-If the saga-level timeout expires, all completed legs are compensated immediately regardless of pending legs.
+Rules:
+
+1. Each leg's messages carry `saga_id` and `leg_sequence`. Every leg uses the saga's idempotency key, extended per leg as `H(idempotency_key ‖ ":" ‖ leg_sequence)`.
+2. If leg *n* fails definitively, legs *n−1 … 1* are compensated in **reverse order**. A compensation is idempotent and MUST be retried through transient failures until it returns a definitive `COMPENSATED`, `NOT_APPLICABLE` or `FAILED`.
+3. A leg whose outcome is unknown MUST first be resolved with `STATE_QRY(fence=true)` (§8.3). It is then treated as completed, and compensated, or as never executed.
+4. A definitive `FAILED` compensation moves the saga to `ESCALATED` (`APEX-050`).
+5. The saga timeout is `Σ leg_timeout_i + n × coordination_buffer`. When it expires (`APEX-051`), every pending leg is fenced and resolved per rule 3, and then completed legs are compensated per rule 2.
 
 ---
 
@@ -775,206 +809,222 @@ If the saga-level timeout expires, all completed legs are compensated immediatel
 
 ### 10.1 Connectivity States
 
-APEX recognizes four connectivity states that POS/ATM/mobile clients may experience:
-
-| State | Description | Maximum Transaction Age for Offline Auth |
+| State | Detection | Behaviour |
 |---|---|---|
-| `FULL` | Bidirectional, low-latency connection | N/A — online always |
-| `DEGRADED` | High latency (>500ms) or packet loss (>1%) | N/A — online with retries |
-| `INTERMITTENT` | Connection drops and recovers | N/A — buffer and retry |
-| `OFFLINE` | No connectivity | See §10.2 |
+| `FULL` | RTT ≤ 500 ms, loss ≤ 1 % | Normal |
+| `DEGRADED` | RTT > 500 ms or loss > 1 % | §10.3 |
+| `INTERMITTENT` | ≥ 2 connection failures in 60 s | Retransmission per §7.3; no new transactions while a `STATUS_PING` is failing |
+| `OFFLINE` | `STATUS_PING` fails for ≥ 2 × `cdp_ack_timeout` | §10.2 |
 
-### 10.2 Offline Authorization (Store-and-Forward)
+### 10.2 Offline Authorisation (declared exception to Axiom V)
 
-For scenarios where a terminal loses connectivity entirely (e.g., network outage, infrastructure failure), APEX permits limited offline authorization subject to strict constraints:
+Offline authorisation breaks Axiom V on purpose. The *acquirer* accepts the credit risk, within strict bounds:
 
-**Permitted Conditions:**
-- Terminal has a valid, unexpired offline authorization certificate from the acquiring institution
-- Transaction amount does not exceed the terminal's offline limit
-- Transaction is not flagged as high-risk by local fraud models
-- Terminal's offline transaction counter does not exceed the batch limit
+* The terminal holds a valid offline certificate from its acquirer. The certificate sets `offline_limit` (per transaction), `offline_batch_limit` (count and total) and `offline_max_duration` (≤ 4 h from the first offline transaction).
+* For each offline payment the terminal creates and signs an `offline_authorization` record (`transaction_id`, `idempotency_key`, amount, account token, local timestamp, a monotonic counter) and stores it durably. The customer gets a receipt marked **"OFFLINE — SUBJECT TO AUTHORISATION"**.
+* On reconnection the records are sent in counter order as normal `LOCK_REQ` messages with `offline_authorization` attached, and then run through the full flow.
+* If a custodian rejects an offline transaction, the loss falls on the merchant or acquirer under scheme rules, and the merchant is notified. The customer is never debited twice: the idempotency key was fixed offline.
+* Once any limit is reached, the terminal MUST display **"ONLINE REQUIRED"** and refuse further offline payments.
 
-**Offline Transaction Record:**
-The terminal creates a fully-formed APEX message (LOCK_REQ through CONFIRM_REQ) locally, signing it with its offline certificate, and queues it for transmission.
+### 10.3 Degraded Connections
 
-**Reconnection Behavior:**
-Upon reconnection, the terminal transmits all queued transactions in chronological order. Each is processed with idempotency semantics. If a queued transaction is rejected upon reconnection (e.g., insufficient funds that have since been depleted), the rejection is logged and the merchant is notified. The customer receives a post-authorization chargeback notice.
-
-**Maximum Offline Duration:** 4 hours from first offline transaction. After this period, the terminal MUST refuse further offline transactions and display "ONLINE REQUIRED."
-
-### 10.3 Slow Connection Adaptive Behavior
-
-When connectivity is in `DEGRADED` state:
-
-1. **CDP ACK timeout is extended** proportionally to observed RTT (up to 4× normal)
-2. **Message payload is compressed** using LZ4 before transmission
-3. **Phase confirmations are pipelined** — EXECUTE may be sent before LOCK_ACK CDP_ACK is received, with rollback preparation pre-loaded
-4. **Priority escalation** — degraded-connection transactions are flagged `priority: HIGH` to receive preferential queuing at receiving nodes
+1. The CDP ACK timeout MAY be stretched to observed RTT × 4, up to the T2 maximum. Inequalities (1)–(4) MUST still hold. If they would not, the node MUST stop starting new transactions instead.
+2. Payloads MAY be compressed at the transport layer (for example HTTP `Content-Encoding`). Signatures always cover the uncompressed canonical form. Compression MUST NOT be applied inside an encrypted body.
+3. Transactions MAY be flagged `routing.priority: HIGH`.
+4. Phases MUST NOT be pipelined. `EXEC_REQ` is never sent before a valid `LOCK_ACK` has been received (Axiom V).
 
 ---
 
-## 11. POS & ATM Terminal Specifics
+## 11. POS & ATM Terminal Requirements
 
-### 11.1 POS Terminal Behavioral Requirements
+### 11.1 POS
 
-**Pre-transaction:**
-- Terminal MUST verify its clock is synchronized within 5 seconds of a trusted NTP source
-- Terminal MUST verify its APEX node certificate is valid and not within 24 hours of expiry
-- Terminal MUST perform a connectivity health-check (synthetic STATUS_PING) before displaying the payment prompt
+**Before a transaction:** the clock MUST be within 5 s of trusted NTP; the node certificate MUST be valid and not within 24 h of expiry; a `STATUS_PING` MUST have succeeded within the last 60 s or immediately before the payment prompt.
 
-**During transaction:**
-- Terminal MUST display a "PROCESSING" indicator within 200ms of customer payment gesture
-- Terminal MUST NOT allow the customer to remove card/phone/wrist until CDP_ACK `PERSISTED` is received
-- Terminal MUST display a non-dismissible "PLEASE WAIT — DO NOT REMOVE CARD" message during processing
+**During a transaction:**
+* Show "PROCESSING" within 200 ms (T1) of the customer's payment gesture.
+* Show "PLEASE WAIT — DO NOT REMOVE CARD" (contact) or "PLEASE WAIT" (contactless/mobile) until an outcome is known. The terminal MUST NOT show any outcome before then.
+* Ignore and log any further payment gesture for 5 s after one is accepted, and for the whole time a transaction is non-terminal on that terminal.
 
-**Upon COMMITTED:**
-- Terminal MUST print/display receipt only upon receipt of COMMIT_RCPT
-- Receipt MUST include auth_code, amount, timestamp, and last-four digits
+**Outcomes:**
 
-**Upon UNCERTAIN or timeout:**
-- Terminal MUST display "PLEASE WAIT — VERIFYING TRANSACTION" (NOT "DECLINED")
-- Terminal MUST NOT prompt customer to retry until uncertainty is resolved
-- Terminal MUST NOT display any amount-related message until resolution
-- Terminal MUST attempt active state resolution (§8) before displaying any outcome
-- Only upon confirmed ROLLED_BACK: display "PAYMENT NOT PROCESSED — PLEASE TRY AGAIN"
-- Only upon confirmed COMMITTED: display "PAYMENT APPROVED"
+| Transaction state | Display | Receipt |
+|---|---|---|
+| `COMMITTED` | "PAYMENT APPROVED" | From `COMMIT_RCPT.receipt_for_customer` only |
+| `ROLLED_BACK` | "PAYMENT NOT PROCESSED — YOU HAVE NOT BEEN CHARGED" | Optional decline slip |
+| `UNCERTAIN` (up to T4′) | "PLEASE WAIT — VERIFYING PAYMENT" — never "DECLINED" | None |
+| Still non-terminal after T4′ | "PAYMENT PENDING — DO NOT PAY AGAIN" | **Pending slip** with `transaction_id` and a lookup URL or phone number |
 
-**Prevention of Double-Tap:**
-- Terminal MUST maintain a 5-second lockout after any payment gesture
-- During lockout, any additional payment gesture is silently ignored and logged
-- Terminal MUST generate new idempotency key only if explicitly restarting the transaction after confirmed ROLLED_BACK
+After a pending slip, resolution continues in the background and the outcome is pushed to the merchant system. The terminal MUST refuse to start a payment with the same business fingerprint until the pending one is terminal, unless the merchant operator explicitly overrides (§6.4).
 
-### 11.2 ATM Behavioral Requirements
+A new idempotency key is generated only for a *new* transaction. A transaction is never "restarted".
 
-**Cash Dispensing:**
-The uniquely destructive failure mode of ATMs is dispensing cash without receiving confirmation — or receiving confirmation without dispensing cash.
+### 11.2 ATM
 
-**Pre-dispense lock:**
-Cash shall be locked in the dispense mechanism BEFORE the COMMIT_RCPT is sent. The dispense completion signal from the physical mechanism is incorporated into the COMMIT_RCPT generation. If the mechanism jams, ROLLED_BACK is issued and no debit occurs.
+The ATM is the **Acceptor**. Dispensing cash is the EXECUTE step.
 
-**Post-dispense failure:**
-If the physical mechanism reports dispense success but the network is unavailable to confirm, the terminal stores the dispense record with a hardware-signed attestation and transmits upon reconnection within maximum 15 minutes. If unable to transmit within 15 minutes, the terminal initiates an alert to the acquiring institution's operations center.
+1. `LOCK_REQ` → issuer (custodian) → `LOCK_ACK`.
+2. The ATM *executes locally*: it stages the notes, presents them, and reads the dispenser's hardware-signed count. It persists an `EXECUTED` record with `proof_type: SETTLEMENT_RECEIPT` and the hardware count as `proof_data`.
+3. `CONFIRM_REQ` with `final_amount` = the amount actually dispensed (§9.3 partial capture).
 
-**Partial dispense:**
-If the mechanism dispenses a partial amount (hardware fault), the terminal issues a COMP_REQ for the undispensed portion and provides a receipt noting the dispensed amount versus the requested amount.
+| Event | Handling |
+|---|---|
+| Jam before any note is presented | Record `REJECTED` → `COMP_REQ(LOCK_RELEASE)` → `ROLLED_BACK` |
+| Partial dispense | Confirm the dispensed amount; the custodian releases the remainder; the receipt shows requested vs dispensed |
+| Notes presented, network down | Keep the signed dispense record; confirm through the §9.2 acceptor-side path on reconnection, within `lock_duration`. If not connected within 15 minutes, raise an operations alert. |
+| Notes retracted (customer did not take them) | Treat as a partial dispense of the amount not retracted, per the hardware count |
 
 ---
 
-## 12. Cryptographic Asset Integration
+## 12. Crypto-Asset Settlement Profile
 
-### 12.1 On-Chain Settlement
+### 12.1 On-Chain Execution
 
-For transactions settled on public blockchains, APEX extends the standard flow:
+`EXECUTION` proofs carry `proof_type: BLOCKCHAIN_TX_HASH`. The acceptor MUST NOT sign an `EXECUTION` attestation until the on-chain transfer satisfies the asset's finality policy. As a result, inequality (3) MUST budget for that finality time inside `lock_duration`.
 
-The `execution_proof` in EXEC_ACK carries `proof_type: BLOCKCHAIN_TX_HASH` with the transaction hash as `proof_data`. The CONFIRM_REQ cannot be sent until the blockchain transaction has received a minimum number of confirmations as specified by the asset's confirmation policy:
+Default policies (informative — custodians MUST publish their own):
 
-| Asset Class | Minimum Confirmations | Estimated Wait |
+| Asset / network | Finality criterion | Typical time |
 |---|---|---|
-| Bitcoin (BTC) | 3 | ~30 minutes |
-| Ethereum (ETH) | 12 | ~2.5 minutes |
-| Stablecoins (ERC-20) | 12 | ~2.5 minutes |
-| Lightning Network | 0 (instant finality) | <1 second |
-| Solana | 1 (finality) | ~0.4 seconds |
+| Bitcoin | 6 confirmations (≥ 3 for low value) | ~60 min |
+| Ethereum and ERC-20 | Block included in a *finalized* checkpoint | ~13 min |
+| Solana and SPL | `finalized` commitment | ~13 s |
+| Lightning Network | HTLC preimage received (payment settled) | seconds |
+| Other chains / L2s | Custodian-published policy (L2s: finality on the L1) | — |
 
-### 12.2 Off-Chain / Custodial Crypto Transfers
+### 12.2 Compensation Is a New Transfer
 
-For transfers between custodied wallets within the same institution or between APEX-registered crypto custodians, the flow is identical to traditional transfers. The `account_identifier` uses the custodian's internal account ID, and the `account_type` is `VIRTUAL`.
+On-chain transfers cannot be undone. `CREDIT_REVERSAL` for an on-chain execution is a new transfer in the opposite direction, which needs its own fees and its own finality. Acceptors in this profile MUST NOT treat a reversal as `COMPENSATED` until that transfer is final.
 
-### 12.3 Cross-Asset Conversion
+### 12.3 Custodial and Off-Chain Transfers
 
-When a transaction involves currency conversion (fiat-to-crypto, crypto-to-fiat, or crypto-to-crypto), an additional `FX_LOCK_REQ`/`FX_LOCK_ACK` phase precedes the standard LOCK phase. The FX rate is locked for the duration of the transaction, and the rate lock reference is included in subsequent messages.
+Transfers between accounts held by APEX-registered custodians use `account_type: VIRTUAL` and the normal flow.
+
+### 12.4 Cross-Asset Conversion
+
+Conversions (fiat↔crypto, crypto↔crypto, cross-currency fiat) need an `FX_LOCK_REQ` / `FX_LOCK_ACK` before `LOCK_REQ`. The FX lock MUST outlive `lock_duration`. Its reference is carried in `EXEC_REQ.fx_lock_reference`. If the FX lock has expired, the execution is rejected with `APEX-032`.
 
 ---
 
 ## 13. Reconciliation & Audit Trail
 
-### 13.1 The Append-Only Audit Log
+### 13.1 Audit Log
 
-Every APEX participant MUST maintain an append-only audit log in which every state transition is recorded as an immutable entry. The log is a hash chain: each entry contains the SHA3-256 of the previous entry, creating a tamper-evident sequence.
-
-**Audit Log Entry Schema:**
+Every participant MUST keep an append-only audit log per node. Each entry has this form:
 
 ```json
 {
-  "entry_id": "<UUID v7>",
-  "prev_entry_hash": "<SHA3-256 of previous entry>",
-  "entry_hash": "<SHA3-256 of this entry's content + prev_entry_hash>",
-  "transaction_id": "<UUID v7>",
+  "sequence": 1042,
+  "entry_id": "<UUIDv7>",
+  "prev_entry_hash": "<hash of entry 1041, or 64 zeros for sequence 0>",
+  "transaction_id": "<UUIDv7>",
+  "state_machine": "TRANSACTION | LOCK | EXECUTION | SAGA",
   "state_from": "EXECUTE_PENDING",
   "state_to": "EXECUTED",
-  "transition_at": "2024-11-15T14:23:46.789012Z",
-  "actor_institution": "<BIC>",
-  "actor_node": "<node_id>",
-  "trigger_message_envelope_id": "<UUID v7>",
+  "transition_at": "2026-03-15T14:23:46.789012Z",
+  "actor_institution": "ACQRUS33",
+  "actor_node": "acq-node-1",
+  "trigger_envelope_id": "<UUIDv7 or null>",
   "trigger_message_type": "EXEC_ACK",
-  "financial_effect": {
-    "account": "<account_identifier>",
-    "direction": "CREDIT",
-    "amount": "1500.00",
-    "currency": "USD"
-  },
-  "entry_signature": "<Ed25519 signature over all fields>",
-  "signing_key_id": "<key fingerprint>"
+  "financial_effect": { "account": "...", "direction": "CREDIT", "amount": { "value": "1500.00", "currency": "USD" } },
+  "signing_key_id": "<key id>",
+  "entry_hash": "<H(JCS(entry without entry_hash and entry_signature))>",
+  "entry_signature": "<Sign(k, entry_hash as ASCII)>"
 }
 ```
 
-### 13.2 End-of-Day Reconciliation
+A verifier recomputes every `entry_hash`, checks each `prev_entry_hash` link and checks every signature.
 
-APEX mandates an automated end-of-day reconciliation process between each pair of transacting institutions:
+### 13.2 Witness Checkpoints
 
-1. Each institution generates a reconciliation report covering all transactions in terminal states within the settlement day
-2. Reports are exchanged via `RECON_REQ`/`RECON_RSP` messages
-3. Discrepancies are flagged and escalated to the DRN within 2 hours
-4. Net settlement amounts are computed and submitted to the clearing house
+At least every 10 minutes, and at end of day, a node MUST send `AUDIT_CHECKPOINT {log_id, entry_count, head_hash}` to one or more Witnesses. Each Witness counter-signs it and keeps it. Later, a log can be checked against any co-signed checkpoint: a rewrite changes `head_hash`, and a truncation lowers `entry_count`. Either is caught. (Without an external anchor, a hash chain proves only internal consistency.)
 
-### 13.3 Real-Time Discrepancy Detection
+### 13.3 End-of-Day Reconciliation
 
-In addition to end-of-day reconciliation, APEX requires *real-time discrepancy detection* for transactions involving amounts exceeding jurisdiction-specific thresholds. Upon each `COMMIT_RCPT`, both parties immediately compare their recorded amounts and confirm mathematical consistency. Any variance of more than 1 minor unit triggers an automatic dispute.
+1. Each pair of counterparties exchanges `RECON_REQ` / `RECON_RSP` covering every transaction that reached a terminal local state on the settlement date.
+2. These conditions are discrepancies:
+   * a custodian `COMMITTED` lock with no matching acceptor `EXECUTED` record (`APEX-081`);
+   * an acceptor `EXECUTED` record whose lock is `RELEASED`/`EXPIRED` and which has not been `REVERSED` (`APEX-081`);
+   * amounts that differ by any amount (`APEX-080`).
+3. Discrepancies MUST be escalated to the DRN within 2 hours. Net positions are then submitted to the clearing or settlement system.
+
+### 13.4 Real-Time Checks
+
+When a party receives `COMMIT_RCPT`, it MUST compare `final_amount` with its own record. Any difference starts a dispute immediately (`APEX-080`).
 
 ---
 
 ## 14. Security Architecture
 
-### 14.1 Transport Security
+### 14.1 Transport
 
-All APEX communications MUST use TLS 1.3 or higher with the following cipher suite preferences:
-- `TLS_AES_256_GCM_SHA384` (primary)
-- `TLS_CHACHA20_POLY1305_SHA256` (fallback)
+* TLS 1.3 (RFC 8446) only. Recommended cipher suites: `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`.
+* mTLS is REQUIRED between institutions. Terminals MUST pin the acquirer's certificates or CA.
 
-Mutual TLS (mTLS) is MANDATORY for all inter-institutional communications. Certificate pinning is REQUIRED for POS and ATM terminals.
+### 14.2 Message Security
 
-### 14.2 Message-Level Signatures
+* **Signatures:** Ed25519 (RFC 8032) over `JCS(envelope minus security.signature)`. Signatures are REQUIRED at every conformance level.
+* **Encryption (OPTIONAL):** HPKE (RFC 9180) with suite `DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305`. The sender signs the plaintext envelope, encrypts the *signed* body under the recipient's key, and sets `security.encryption = {"scheme": "HPKE-X25519-CHACHA20POLY1305", "recipient_key_id": "..."}`. After decrypting, the receiver verifies the inner signature.
 
-Independent of transport-level security, every APEX message MUST be signed at the application layer using Ed25519. This ensures that messages cannot be forged or altered even if transport security is compromised (e.g., by a malicious intermediary or a TLS inspection proxy).
+### 14.3 Key Management (APEX-PKI)
 
-### 14.3 Key Management
+* Every signing key is registered to an institution, with `not_before`, `not_after` (≤ 1 year) and a usage (`MESSAGE`, `ATTESTATION`, `AUDIT`, `OFFLINE_TERMINAL`).
+* Revocations MUST reach every participant within 1 hour. Messages signed with a revoked key after its revocation time are refused (`APEX-003`). Attestations signed *before* revocation remain valid evidence.
+* Custodian `LOCK`/`COMMIT` attestation keys and DRN keys MUST be held in HSMs (L4).
 
-- All APEX signing keys are registered in the APEX Public Key Infrastructure (APEX-PKI)
-- Keys have a maximum validity of 1 year
-- Key revocation MUST be propagated to all registered participants within 1 hour
-- Hardware Security Modules (HSMs) are REQUIRED for custodian-level signing operations
+### 14.4 Replay Protection
 
-### 14.4 Replay Attack Prevention
+Replays are prevented by the combination of: a signed `expires_at` (≤ 300 s), a signed `recipient`, the envelope cache (§7.1 step 8) and the idempotency store (§6). An attacker who captures an envelope cannot use it at another institution, cannot use it after it expires, and gains nothing by replaying it before then, because the replay returns the cached result.
 
-The combination of `envelope_id` (UUID v7, time-ordered) and `expires_at` (maximum 5 minutes in the future) prevents replay attacks. Receivers MUST reject any message whose `expires_at` is in the past.
+### 14.5 Clock Discipline
+
+Nodes MUST stay within 5 s of UTC (NTP or PTP) and SHOULD treat a peer whose `STATUS_PONG.node_time` differs by more than 5 s as `DEGRADED`.
+
+### 14.6 Data Minimisation
+
+* Account balances MUST NOT appear in interbank or merchant-facing messages.
+* PANs MUST be tokenised (`account_type: PAN_TOKEN`). Receipts show masked identifiers only.
+* Personal data in `risk_signals` MUST be limited to what fraud prevention requires, and kept no longer than the applicable regulation allows.
 
 ---
 
-## 15. Interoperability with ISO 20022 & Legacy Systems
+## 15. Interoperability with ISO 20022, ISO 8583 & Legacy Systems
 
-### 15.1 APEX-to-ISO 20022 Gateway
+### 15.1 Gateways
 
-For institutions that have implemented ISO 20022 but not APEX, a gateway component translates between the two:
+A gateway translates between APEX and a non-APEX counterparty. It runs the APEX state machines itself, using the legacy side's status messages as triggers. It MUST:
 
-- APEX `LOCK_REQ` → ISO 20022 `pain.001` (Payment Initiation)
-- APEX `LOCK_ACK` → ISO 20022 `pain.002` (Payment Status Report)
-- APEX `COMMIT_RCPT` → ISO 20022 `camt.054` (Bank-to-Customer Debit/Credit Notification)
+* persist a mapping between APEX `transaction_id` and the legacy identifier (UETR, ISO 8583 STAN+RRN, MT field 20);
+* enforce APEX idempotency on behalf of the legacy side;
+* translate legacy timeouts into `UNCERTAIN` and resolve them with legacy status inquiries.
 
-The gateway MUST maintain APEX state machine semantics internally, even when communicating with ISO 20022 endpoints that are stateless.
+### 15.2 ISO 20022 Mapping
 
-### 15.2 SWIFT MT Message Support
+| APEX | ISO 20022 (interbank) | ISO 20022 (customer-to-bank) |
+|---|---|---|
+| `LOCK_REQ` / `EXEC_REQ` | `pacs.008` FI-to-FI Customer Credit Transfer | `pain.001` Customer Credit Transfer Initiation |
+| `LOCK_ACK` / `EXEC_ACK` / `*_REJ` | `pacs.002` FI-to-FI Payment Status Report | `pain.002` Customer Payment Status Report |
+| `COMMIT_RCPT` | `pacs.002` (ACSC) + `camt.054` notification | `camt.054` |
+| `COMP_REQ(CREDIT_REVERSAL)` | `camt.056` Payment Cancellation Request → `pacs.004` Payment Return | — |
+| `COMP_ACK` | `camt.029` Resolution of Investigation / `pacs.004` | — |
+| `STATE_QRY` / `STATE_RSP` | `pacs.028` FI-to-FI Payment Status Request / `pacs.002` | — |
+| `RECON_REQ` / `RSP` | `camt.052` / `camt.053` statements | — |
 
-Legacy SWIFT MT messages (MT103, MT202, etc.) are supported via a translation layer that wraps MT message content within APEX envelopes. The translation layer is responsible for idempotency enforcement and state management, as MT messages carry no native idempotency semantics.
+ISO 20022's **UETR** is a UUIDv4 and cannot be reused as a UUIDv7 `transaction_id`. Gateways MUST store the pair and include the UETR in `body.legacy_reference`.
+
+### 15.3 ISO 8583 Mapping (cards, POS, ATM)
+
+| APEX | ISO 8583 (1987 MTI) |
+|---|---|
+| `LOCK_REQ` / `LOCK_ACK` / `LOCK_REJ` | `0100` / `0110` authorisation request / response |
+| `CONFIRM_REQ` / `COMMIT_RCPT` | `0220` / `0230` completion advice, or clearing record |
+| `COMP_REQ(LOCK_RELEASE)` | `0400` / `0420` reversal (advice) |
+| `STATE_QRY` | Scheme-specific status inquiry, or replay of the `0420` advice |
+| Single-message (`0200`) | `LOCK_REQ` + immediate local `CONFIRM` at the issuer |
+
+### 15.4 SWIFT MT
+
+The MT/MX coexistence period for cross-border payment instructions ended in November 2025. New implementations SHOULD use ISO 20022 for those flows. For MT messages that remain in use, the translation layer wraps the MT text in `body.legacy_payload` and supplies the idempotency and state handling that MT lacks.
 
 ---
 
@@ -982,11 +1032,13 @@ Legacy SWIFT MT messages (MT103, MT202, etc.) are supported via a translation la
 
 | Level | Name | Requirements |
 |---|---|---|
-| **L1** | Basic | JSON schema validation; idempotency keys; CDP_ACK |
-| **L2** | Standard | L1 + State machine; timeout hierarchy; uncertainty resolution |
-| **L3** | Full | L2 + Saga compensation; cryptographic signatures; audit chain |
-| **L4** | Enterprise | L3 + HSM signing; real-time reconciliation; DRN integration |
-| **L4-Crypto** | Crypto | L3 + on-chain settlement; multi-signature wallet integration |
+| **L1** | Core | Envelope and body validation; JCS + Ed25519 signatures on every message; receive pipeline (§7.1); idempotency store (§6.2–6.3); CDP and retransmission (§7) |
+| **L2** | Transactional | L1 + all three state machines (§4); write-ahead rule (§3.4); timeout inequalities (§8.2); uncertainty resolution and fencing (§8.3–8.4); lock guarantee and acceptor-side confirm (§9.2); business fingerprint (§6.4) |
+| **L3** | Full | L2 + sagas (§9.4); hash-chained signed audit log (§13.1); end-of-day reconciliation (§13.3) |
+| **L4** | Enterprise | L3 + HSM-held attestation keys (§14.3); witness checkpoints (§13.2); real-time checks (§13.4); DRN integration |
+| **Profile C** | Crypto | Combinable with L2+: the finality policies and on-chain compensation of §12 |
+
+A conformance claim MUST name the level, any profiles, and the APEX version, for example `APEX 1.1 L3 + C`. The executable conformance suite in `reference/tests/` exercises L1–L3.
 
 ---
 
@@ -995,63 +1047,71 @@ Legacy SWIFT MT messages (MT103, MT202, etc.) are supported via a translation la
 | Code | Category | Description |
 |---|---|---|
 | `APEX-001` | Protocol | Invalid envelope structure |
-| `APEX-002` | Protocol | Message expired (past expires_at) |
-| `APEX-003` | Protocol | Invalid signature |
+| `APEX-002` | Protocol | Message expired (past `expires_at` + skew) |
+| `APEX-003` | Protocol | Invalid signature, or unknown / expired / revoked key |
 | `APEX-004` | Protocol | Unknown message type |
-| `APEX-010` | Idempotency | Duplicate idempotency key — returning cached response |
-| `APEX-011` | Idempotency | Duplicate business transaction detected |
-| `APEX-012` | Idempotency | Transaction in terminal COMMITTED state — no further operations |
-| `APEX-013` | Idempotency | Transaction in terminal ROLLED_BACK state — no further operations |
+| `APEX-005` | Protocol | Recipient mismatch |
+| `APEX-006` | Protocol | Unsupported `apex_version` |
+| `APEX-007` | Protocol | `created_at` in the future beyond skew |
+| `APEX-008` | Protocol | Envelope ID reused with different content |
+| `APEX-009` | Protocol | Invalid message body |
+| `APEX-010` | Idempotency | Duplicate — cached response returned (informational) |
+| `APEX-011` | Idempotency | Duplicate business transaction; override required |
+| `APEX-012` | Idempotency | Transaction already COMMITTED |
+| `APEX-013` | Idempotency | Transaction already ROLLED_BACK / released / expired / reversed |
+| `APEX-014` | Idempotency | Idempotency key reused with different payload or transaction |
 | `APEX-020` | Lock | Insufficient funds |
 | `APEX-021` | Lock | Account frozen |
 | `APEX-022` | Lock | Daily limit exceeded |
-| `APEX-023` | Lock | AML hold applied |
+| `APEX-023` | Lock | AML hold |
 | `APEX-024` | Lock | Lock reference not found |
 | `APEX-025` | Lock | Lock expired |
+| `APEX-026` | Lock | Lock already released or finalised |
+| `APEX-027` | Lock | Insufficient remaining lock time for execution |
+| `APEX-028` | Lock | Debiting account not found |
+| `APEX-029` | Lock | Currency mismatch on debiting account |
 | `APEX-030` | Execution | Crediting account not found |
-| `APEX-031` | Execution | Currency mismatch |
+| `APEX-031` | Execution | Currency mismatch on crediting account |
 | `APEX-032` | Execution | FX lock expired |
 | `APEX-033` | Execution | Execution proof invalid |
-| `APEX-040` | Confirmation | Lock reference mismatch |
+| `APEX-034` | Execution | Lock attestation invalid |
+| `APEX-035` | Execution | Crediting account cannot receive (frozen / closed) |
+| `APEX-040` | Confirmation | Lock reference or transaction mismatch |
 | `APEX-041` | Confirmation | Execution reference mismatch |
-| `APEX-042` | Confirmation | Amount mismatch between lock and execution |
+| `APEX-042` | Confirmation | Amount mismatch |
+| `APEX-043` | Confirmation | Invalid state transition |
 | `APEX-050` | Saga | Compensation failed — manual intervention required |
 | `APEX-051` | Saga | Saga timeout exceeded |
+| `APEX-052` | Saga | Compensation not permitted (effect already settled) |
 | `APEX-060` | Network | CDP_ACK timeout |
-| `APEX-061` | Network | Max retries exceeded |
+| `APEX-061` | Network | Max retransmissions exceeded |
 | `APEX-062` | Network | Participant unreachable |
-| `APEX-070` | Uncertainty | Resolution query failed — no responses |
-| `APEX-071` | Uncertainty | Conflicting state responses from participants |
-| `APEX-080` | Reconciliation | Amount discrepancy detected |
-| `APEX-081` | Reconciliation | Missing transaction in counterparty report |
+| `APEX-070` | Uncertainty | Resolution window elapsed — escalated |
+| `APEX-071` | Uncertainty | Conflicting state evidence |
+| `APEX-072` | Uncertainty | Transaction fenced |
+| `APEX-080` | Reconciliation | Amount discrepancy |
+| `APEX-081` | Reconciliation | Missing or unmatched counterparty record |
 
 ---
 
 ## 18. Glossary
 
-**Atomicity:** The property whereby a transaction either fully completes or has no effect. There is no partial execution.
-
-**CDP:** Confirmed Delivery Protocol. APEX's application-layer acknowledgement mechanism that extends beyond TCP ACK.
-
-**Compensation:** The reverse of a forward transaction step, used in saga patterns to undo completed work when a later step fails.
-
-**DRN:** Dispute Resolution Node. A mutually-trusted third party that arbitrates uncertain or disputed transactions.
-
-**Idempotency:** The property whereby executing an operation multiple times produces the same result as executing it once.
-
-**Lock:** A reservation of funds that prevents them from being used for other purposes while a transaction is in progress.
-
-**Saga:** A sequence of local transactions with corresponding compensating transactions, used for distributed operations that cannot use traditional locking.
-
-**Settlement:** The final transfer of funds between institutions, as distinct from authorization (locking).
-
-**State Machine:** A formal model of computation consisting of states, transitions, and guards that precisely defines all valid behaviors.
-
-**UNCERTAIN:** A transient state in which the outcome of a transaction cannot be determined without active querying of participants.
-
-**WAL:** Write-Ahead Log. A database technique ensuring durability by writing changes to a log before applying them to the main data store.
+**Acceptor:** The party that credits the destination account and issues the execution proof.
+**Attestation:** A signed, portable claims object (§5.3).
+**CDP:** Confirmed Delivery Protocol. Application-level acknowledgement that a message was persisted.
+**Compensation:** A step that semantically undoes an earlier completed step.
+**Custodian:** The party holding the debited account. It issues lock guarantees.
+**DRN:** Dispute Resolution Node. Issues binding, signed rulings for `ESCALATED` transactions.
+**Fence:** A tombstone that makes `NO_RECORD` final by refusing late messages (§8.4).
+**Idempotency key:** A random 256-bit identifier that makes retries safe (§6.1).
+**Business fingerprint:** A deterministic hash used to catch human duplicates (§6.4).
+**JCS:** JSON Canonicalization Scheme, RFC 8785.
+**Lock:** A time-bounded reservation of funds, backed by a signed guarantee.
+**Saga:** An ordered list of local steps with compensations, used across institutions.
+**UETR:** Unique End-to-end Transaction Reference (ISO 20022).
+**Witness:** A node that counter-signs audit-log checkpoints.
+**Write-ahead:** Persisting a state change before sending the messages it causes.
 
 ---
 
-*APEX Protocol Specification v1.0.0 — End of Document*
-*This specification is released under Creative Commons Attribution 4.0 International (CC BY 4.0)*
+*APEX Protocol Specification v1.1.0. Released under Creative Commons Attribution 4.0 International (CC BY 4.0).*

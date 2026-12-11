@@ -1,137 +1,74 @@
 # APEX Protocol — Atomic Payment EXchange Protocol
 
-> A behavioral financial transaction protocol designed to eliminate ambiguity in distributed payment systems through deterministic state transitions, cryptographic verification, and application-layer delivery guarantees.
+> A behavioural payment protocol. Every transaction ends in exactly one outcome, `COMMITTED` or `ROLLED_BACK`, that every party agrees on and can prove, however messages are lost, delayed, duplicated or interrupted.
 
----
-
-## Overview
-
-APEX (Atomic Payment EXchange Protocol) is a distributed transaction protocol that defines **how financial systems behave under failure, uncertainty, and partial network conditions**.
-
-Unlike traditional standards such as ISO 20022, which primarily define message formats, APEX defines:
-
-- Transaction **state machine semantics**
-- **Idempotency and deduplication rules**
-- Application-level **delivery confirmation (CDP)**
-- Formal **failure classification**
-- Cross-institution **saga-based compensation**
-- Cryptographically verifiable **audit trails**
-
-The goal of APEX is to ensure that every transaction deterministically resolves to either:
-
-- `COMMITTED` (success), or  
-- `ROLLED_BACK` (no effect)
-
-No transaction remains permanently in an unknown state.
+[Specification v1.1.0](./APEX_SPECIFICATION.md) · [Reference implementation](./reference/) · [Changelog](./CHANGELOG.md)
 
 ---
 
 ## Why APEX Exists
 
-Modern financial systems suffer from a well-known class of issues:
+ISO 20022 and ISO 8583 define what payment messages *contain*. They say little about what each party must *do* when a reply never arrives. The result is a familiar set of problems:
 
-- Double charging due to retry ambiguity
-- Lost confirmations causing inconsistent UI states (e.g., POS "declined" while funds are debited)
-- Partial failures across institutions
-- Lack of deterministic rollback behavior
-- Weak application-layer delivery guarantees beyond TCP acknowledgements
+- A customer debited while the POS terminal shows "DECLINED", who then pays again
+- Duplicate charges from retries
+- Funds stuck at an intermediary after a partial multi-bank failure
+- Locks that are never released, or credits that are never matched by a debit
 
-APEX addresses these by introducing a **strict behavioral contract across all participating systems**.
+APEX defines how every participant behaves under uncertainty, so these outcomes cannot happen in a conforming implementation.
 
----
+## Core Ideas
 
-## Core Principles
+| Idea | In one line | Spec |
+|---|---|---|
+| **Definite resolution** | Only `COMMITTED` and `ROLLED_BACK` are terminal. Unknown outcomes are resolved by querying the parties, never by guessing. | §1.2, §8 |
+| **Lock → Execute → Confirm** | Funds are reserved under a signed guarantee before any credit; the debit is final only with signed proof of the credit. | §9 |
+| **Idempotency + CDP** | Every retry is safe. Application-level ACKs confirm that the receiver *persisted* the message, not just that the bytes arrived. | §6, §7 |
+| **Fencing** | When a party reports "no record", it also blocks late-arriving messages for that transaction, so the answer cannot be overtaken. | §8.4 |
+| **Portable attestations** | Locks, executions, commits and rulings are signed statements that any party can verify. | §5.3 |
+| **Tamper-evident audit** | Hash-chained, signed logs with witness-cosigned checkpoints. | §13 |
 
-APEX is built on the following foundational principles:
+## Transaction Flow
 
-- **Deterministic resolution** — every transaction must end in a known terminal state
-- **Idempotent execution** — retries must never create duplicate effects
-- **Cryptographic accountability** — all state transitions are signed and verifiable
-- **Hierarchical timeout handling** — uncertainty is explicitly modeled and resolved
-- **Lock–Execute–Confirm lifecycle** — structured financial execution pipeline
-- **Audit immutability** — all actions are append-only and tamper-evident
+```
+Initiator ──LOCK_REQ──► Custodian (payer's bank)    reserve funds, sign LOCK guarantee
+Initiator ──EXEC_REQ──► Acceptor  (payee's bank)    verify guarantee offline, credit, sign EXECUTION proof
+Initiator ──CONFIRM──►  Custodian                   verify proof, debit, sign COMMIT
+```
 
----
-
-## Key Features
-
-- Transaction state machine with formal transitions
-- Confirmed Delivery Protocol (CDP) beyond TCP-level ACKs
-- Idempotency key system based on deterministic business parameters
-- Saga-based compensation for multi-institution workflows
-- Distributed reconciliation and audit chain
-- Support for legacy systems (ISO 20022, SWIFT MT)
-- Crypto and fiat interoperability
-
----
-
-## High-Level Transaction Flow
-
-1. **Lock** — funds are reserved at the debiting institution  
-2. **Execute** — funds are credited at the receiving institution  
-3. **Confirm** — transaction is permanently committed  
-
-If any step fails or times out, APEX enters a controlled **uncertainty resolution phase**, ensuring eventual convergence to a terminal state.
-
----
-
-## Specification
-
-The full technical specification is available here:
-
-👉 [APEX_SPECIFICATION.md](./APEX_SPECIFICATION.md)
-
-It includes:
-
-- Full state machine definition
-- JSON message schemas
-- CDP protocol design
-- Failure taxonomy
-- Idempotency engine
-- Saga compensation model
-- Security and cryptography layer
-- POS / ATM behavior rules
-- Interoperability with ISO 20022
-
----
+If any step times out, the transaction enters `UNCERTAIN`. The initiator then queries the participants (fencing where needed) and moves either forward to `COMMITTED` or back to `ROLLED_BACK`. If that cannot be done within the resolution window, the transaction is `ESCALATED` to a Dispute Resolution Node, whose signed ruling makes it terminal.
 
 ## Conformance Levels
 
-| Level | Description |
-|------|------------|
-| L1 | Basic schema + idempotency |
-| L2 | State machine + CDP |
-| L3 | Full protocol + cryptographic signing |
-| L4 | Enterprise + reconciliation + DRN |
-| L4-Crypto | Blockchain settlement support |
+| Level | Adds |
+|---|---|
+| **L1 Core** | Envelope validation, JCS + Ed25519 signatures on every message, receive pipeline, idempotency store, CDP |
+| **L2 Transactional** | State machines, write-ahead rule, timeout inequalities, uncertainty resolution with fencing, lock guarantee, business fingerprint |
+| **L3 Full** | Sagas, signed audit chain, end-of-day reconciliation |
+| **L4 Enterprise** | HSM attestation keys, witness checkpoints, real-time checks, DRN integration |
+| **Profile C** | Crypto-asset finality and on-chain compensation (combinable with L2+) |
 
----
+## Try It
 
-## Use Cases
+```bash
+cd reference
+pip install -e .
+python -m apex_protocol demo            # one scenario per failure class F1–F10
+python -m apex_protocol demo f4 --events
+python -m apex_protocol chaos --seeds 50
+python -m unittest discover -s tests
+```
 
-- Card payment processing systems
-- Banking backend transaction engines
-- Cross-border remittance platforms
-- ATM / POS infrastructure
-- Digital wallet systems
-- Crypto custodial settlement layers
+## Repository Layout
 
----
+| Path | Contents |
+|---|---|
+| [`APEX_SPECIFICATION.md`](./APEX_SPECIFICATION.md) | The normative specification |
+| [`reference/`](./reference/) | Python reference implementation, simulator and conformance tests |
+| [`CHANGELOG.md`](./CHANGELOG.md) | Version history |
 
 ## Status
 
-**Version:** 1.0.0  
-**Maturity:** Technical specification (pre-implementation standard proposal)  
-**License:** CC BY 4.0  
+**Version:** 1.1.0 (draft standard proposal) · **Specification licence:** CC BY 4.0
 
----
-
-## Contributing
-
-This protocol is currently in specification stage. Discussion, feedback, and formal review are welcome.
-
----
-
-## License
-
-This project is licensed under the Creative Commons Attribution 4.0 International (CC BY 4.0).
+Feedback, formal review and independent implementations are welcome. Open an issue that cites the section number.
